@@ -11,6 +11,7 @@ import {
 import {
   isSafeMediaUrl,
   renderInlineMarkdown,
+  sanitizeCssColorValue,
   stripInlineMarkdown,
   execRichCommandAndSync,
   applyTextColorToSelection,
@@ -172,15 +173,122 @@ const BG_COLOR_OPTIONS = [
   { name: '暗夜極黑', value: '#18181b', border: '#27272a' },
 ];
 
-// 文字色彩選項
-const TEXT_COLOR_OPTIONS = [
-  { name: '深炭黑', value: '#18181b' },
-  { name: '午夜藍', value: '#1e293b' },
-  { name: '石板灰', value: '#475569' },
-  { name: '咖啡棕', value: '#451a03' },
-  { name: '冷杉綠', value: '#064e3b' },
-  { name: '酒紅', value: '#881337' },
-];
+// 樣式頁籤文字色彩選項（2×6 網格前 11 色，第 12 格為可展開彩虹檢色器）
+export const TEXT_COLOR_OPTIONS = [
+  { name: '深炭灰', value: '#3b3e3f' },
+  { name: '石板灰', value: '#687485' },
+  { name: '中淺灰', value: '#9fa4a8' },
+  { name: '電光藍', value: '#0200f5' },
+  { name: '皇家藍', value: '#2862f6' },
+  { name: '天空藍', value: '#53b7e0' },
+  { name: '薄荷綠', value: '#5bc78b' },
+  { name: '亮紫', value: '#b325f6' },
+  { name: '鮮紅', value: '#db3135' },
+  { name: '暖橘', value: '#ef9737' },
+  { name: '焦糖棕', value: '#7e5019' },
+] as const;
+
+export interface HsvColor {
+  h: number;
+  s: number;
+  v: number;
+}
+
+const DEFAULT_TEXT_PICKER_HEX = TEXT_COLOR_OPTIONS[0].value;
+const VALID_HEX_3_OR_6_RE = /^#?([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/;
+const VALID_HEX_6_RE = /^#?([0-9a-fA-F]{6})$/;
+
+/**
+ * 驗證並正規化 3 碼或 6 碼 HEX 色碼，自動補前導 `#` 並轉為 6 碼小寫；非法格式回傳 `null`
+ */
+export function normalizeHexColorInput(raw: string): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  const match = VALID_HEX_3_OR_6_RE.exec(trimmed);
+  if (!match) return null;
+  const digits = match[1].toLowerCase();
+  if (digits.length === 3) {
+    return `#${digits[0]}${digits[0]}${digits[1]}${digits[1]}${digits[2]}${digits[2]}`;
+  }
+  return `#${digits}`;
+}
+
+/**
+ * 將 HEX 色碼（支援 `#RGB` 與 `#RRGGBB`）轉換為 HSV（h: 0..360, s: 0..100, v: 0..100）
+ */
+export function hexToHsv(hex: string): HsvColor {
+  const normalized = normalizeHexColorInput(hex) || DEFAULT_TEXT_PICKER_HEX;
+  const r = parseInt(normalized.slice(1, 3), 16) / 255;
+  const g = parseInt(normalized.slice(3, 5), 16) / 255;
+  const b = parseInt(normalized.slice(5, 7), 16) / 255;
+
+  const max = Math.max(r, g, b);
+  const min = Math.min(r, g, b);
+  const delta = max - min;
+
+  let h = 0;
+  if (delta !== 0) {
+    if (max === r) {
+      h = 60 * (((g - b) / delta) % 6);
+    } else if (max === g) {
+      h = 60 * ((b - r) / delta + 2);
+    } else {
+      h = 60 * ((r - g) / delta + 4);
+    }
+    if (h < 0) h += 360;
+  }
+
+  const s = max === 0 ? 0 : (delta / max) * 100;
+  const v = max * 100;
+
+  return { h, s, v };
+}
+
+/**
+ * 將 HSV（h: 0..360, s: 0..100, v: 0..100）轉換為 6 碼小寫 `#rrggbb`
+ */
+export function hsvToHex(h: number, s: number, v: number): string {
+  const safeH = Number.isFinite(h) ? ((h % 360) + 360) % 360 : 0;
+  const safeS = Number.isFinite(s) ? Math.min(100, Math.max(0, s)) : 0;
+  const safeV = Number.isFinite(v) ? Math.min(100, Math.max(0, v)) : 0;
+
+  const sn = safeS / 100;
+  const vn = safeV / 100;
+  const c = vn * sn;
+  const x = c * (1 - Math.abs(((safeH / 60) % 2) - 1));
+  const m = vn - c;
+
+  let r1 = 0;
+  let g1 = 0;
+  let b1 = 0;
+
+  if (safeH < 60) {
+    r1 = c;
+    g1 = x;
+  } else if (safeH < 120) {
+    r1 = x;
+    g1 = c;
+  } else if (safeH < 180) {
+    g1 = c;
+    b1 = x;
+  } else if (safeH < 240) {
+    g1 = x;
+    b1 = c;
+  } else if (safeH < 300) {
+    r1 = x;
+    b1 = c;
+  } else {
+    r1 = c;
+    b1 = x;
+  }
+
+  const toHexByte = (channel: number) =>
+    Math.min(255, Math.max(0, Math.round((channel + m) * 255)))
+      .toString(16)
+      .padStart(2, '0');
+
+  return `#${toHexByte(r1)}${toHexByte(g1)}${toHexByte(b1)}`;
+}
 
 // 精選封面圖片庫
 const PRESET_COVERS = [
@@ -298,6 +406,14 @@ export function InspectorPanel({
   const [showBgPicker, setShowBgPicker] = useState<boolean>(false);
   const [showCardBgPicker, setShowCardBgPicker] = useState<boolean>(false);
   const [showTextPicker, setShowTextPicker] = useState<boolean>(false);
+  const [showTextCustomPicker, setShowTextCustomPicker] = useState<boolean>(false);
+  const [textPickerHsv, setTextPickerHsv] = useState<HsvColor>(() =>
+    hexToHsv(doc.docTextColor || DEFAULT_TEXT_PICKER_HEX)
+  );
+  const [textHexInput, setTextHexInput] = useState<string>(
+    () => normalizeHexColorInput(doc.docTextColor || '') || ''
+  );
+  const [textHexError, setTextHexError] = useState<string>('');
   const [showCoverModal, setShowCoverModal] = useState<boolean>(false);
   const [showPresetsMenu, setShowPresetsMenu] = useState<boolean>(false);
   const [customCoverInput, setCustomCoverInput] = useState<string>('');
@@ -306,6 +422,13 @@ export function InspectorPanel({
   const [presentSlideIdx, setPresentSlideIdx] = useState<number>(0);
 
   const colorInputRef = useRef<HTMLInputElement>(null);
+  const textSvPadRef = useRef<HTMLDivElement>(null);
+  const textSvDraggingRef = useRef<boolean>(false);
+  const textSvLastPointerDownRef = useRef<{ time: number; x: number; y: number } | null>(null);
+  const isEditingTextHexRef = useRef<boolean>(false);
+  const lastImmediateHexRef = useRef<string | null>(null);
+  const textPickerHsvRef = useRef<HsvColor>(textPickerHsv);
+  textPickerHsvRef.current = textPickerHsv;
 
   // 當選區行內文字色彩或選中 block 變更時，即時同步調色盤預選顏色
   useEffect(() => {
@@ -328,6 +451,28 @@ export function InspectorPanel({
     if (doc.dividerStyle) setActiveDivider(doc.dividerStyle);
     if (doc.themePreset) setThemePreset(doc.themePreset);
   }, [doc.docFont, doc.dividerStyle, doc.themePreset]);
+
+  // 當外部 doc.docTextColor 變更（套用樣板、Undo、切換文件）時，同步檢色器 HSV 與 HEX 輸入框
+  useEffect(() => {
+    const normalized = doc.docTextColor ? normalizeHexColorInput(doc.docTextColor) : null;
+    if (normalized) {
+      const currentHsv = textPickerHsvRef.current;
+      const currentHex = hsvToHex(currentHsv.h, currentHsv.s, currentHsv.v);
+      if (normalized !== currentHex) {
+        setTextPickerHsv(hexToHsv(normalized));
+      }
+      if (!isEditingTextHexRef.current) {
+        setTextHexInput(normalized);
+        setTextHexError('');
+      }
+    } else {
+      if (!isEditingTextHexRef.current) {
+        setTextHexInput('');
+        setTextHexError('');
+      }
+      setTextPickerHsv(hexToHsv(DEFAULT_TEXT_PICKER_HEX));
+    }
+  }, [doc.docTextColor]);
 
   // 簡報展示模式 (Present Mode) 鍵盤快捷鍵：ESC 關閉、左右方向鍵翻頁
   useEffect(() => {
@@ -523,12 +668,173 @@ export function InspectorPanel({
     }
   };
 
-  const handleDocTextChange = (color: string) => {
-    setShowTextPicker(false);
+  const handleDocTextChange = (color: string, nextHsv?: HsvColor) => {
+    const normalized = normalizeHexColorInput(color);
+    if (!normalized) return;
+    lastImmediateHexRef.current = null;
+    setTextPickerHsv(nextHsv || hexToHsv(normalized));
+    setTextHexInput(normalized);
+    setTextHexError('');
     if (onApplyDocStyle) {
-      onApplyDocStyle({ docTextColor: color });
+      onApplyDocStyle({ docTextColor: normalized });
     }
   };
+
+  const handleDocTextReset = () => {
+    lastImmediateHexRef.current = null;
+    setTextPickerHsv(hexToHsv(DEFAULT_TEXT_PICKER_HEX));
+    setTextHexInput('');
+    setTextHexError('');
+    if (onApplyDocStyle) {
+      onApplyDocStyle({ docTextColor: '' });
+    }
+  };
+
+  const updateTextColorFromSvPoint = (el: HTMLElement, clientX: number, clientY: number) => {
+    const rect = el.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    const clampedX = Math.min(Math.max(0, clientX - rect.left), rect.width);
+    const clampedY = Math.min(Math.max(0, clientY - rect.top), rect.height);
+    const nextS = Math.round((clampedX / rect.width) * 100);
+    const nextV = Math.round((1 - clampedY / rect.height) * 100);
+    const nextHsv: HsvColor = {
+      h: textPickerHsvRef.current.h,
+      s: nextS,
+      v: nextV,
+    };
+    handleDocTextChange(hsvToHex(nextHsv.h, nextHsv.s, nextHsv.v), nextHsv);
+  };
+
+  const handleTextSvPointerDown = (e: PointerEvent) => {
+    const el = e.currentTarget as HTMLElement | null;
+    if (!el) return;
+    textSvDraggingRef.current = true;
+    textSvLastPointerDownRef.current = { time: Date.now(), x: e.clientX, y: e.clientY };
+    try {
+      el.setPointerCapture?.(e.pointerId);
+    } catch {
+      // 測試合成事件可能無有效 pointerId，忽略即可
+    }
+    updateTextColorFromSvPoint(el, e.clientX, e.clientY);
+  };
+
+  const handleTextSvPointerMove = (e: PointerEvent) => {
+    if (!textSvDraggingRef.current) return;
+    const el = e.currentTarget as HTMLElement | null;
+    if (!el) return;
+    updateTextColorFromSvPoint(el, e.clientX, e.clientY);
+  };
+
+  const handleTextSvPointerUp = (e: PointerEvent) => {
+    textSvDraggingRef.current = false;
+    const el = e.currentTarget as HTMLElement | null;
+    if (!el) return;
+    try {
+      el.releasePointerCapture?.(e.pointerId);
+    } catch {
+      // 忽略
+    }
+  };
+
+  const handleTextSvClick = (e: MouseEvent) => {
+    const last = textSvLastPointerDownRef.current;
+    textSvLastPointerDownRef.current = null;
+    if (last && Date.now() - last.time < 300 && last.x === e.clientX && last.y === e.clientY) {
+      return;
+    }
+    const el = e.currentTarget as HTMLElement | null;
+    if (!el) return;
+    updateTextColorFromSvPoint(el, e.clientX, e.clientY);
+  };
+
+  const handleTextSvKeyDown = (e: KeyboardEvent) => {
+    const step = e.shiftKey ? 10 : 2;
+    const cur = textPickerHsvRef.current;
+    let nextS = cur.s;
+    let nextV = cur.v;
+    if (e.key === 'ArrowRight') {
+      nextS = Math.min(100, cur.s + step);
+    } else if (e.key === 'ArrowLeft') {
+      nextS = Math.max(0, cur.s - step);
+    } else if (e.key === 'ArrowUp') {
+      nextV = Math.min(100, cur.v + step);
+    } else if (e.key === 'ArrowDown') {
+      nextV = Math.max(0, cur.v - step);
+    } else {
+      return;
+    }
+    e.preventDefault();
+    const nextHsv: HsvColor = { h: cur.h, s: nextS, v: nextV };
+    handleDocTextChange(hsvToHex(nextHsv.h, nextHsv.s, nextHsv.v), nextHsv);
+  };
+
+  const handleTextHueChange = (e: Event) => {
+    const rawHue = Number((e.currentTarget as HTMLInputElement).value);
+    if (!Number.isFinite(rawHue)) return;
+    const clampedHue = Math.min(360, Math.max(0, rawHue));
+    const cur = textPickerHsvRef.current;
+    const nextHsv: HsvColor = { h: clampedHue, s: cur.s, v: cur.v };
+    handleDocTextChange(hsvToHex(nextHsv.h, nextHsv.s, nextHsv.v), nextHsv);
+  };
+
+  const handleTextHexInputChange = (e: Event) => {
+    const rawVal = (e.currentTarget as HTMLInputElement).value;
+    setTextHexInput(rawVal);
+    setTextHexError('');
+    const trimmed = rawVal.trim();
+    if (VALID_HEX_6_RE.test(trimmed)) {
+      const normalized = normalizeHexColorInput(trimmed);
+      if (normalized) {
+        lastImmediateHexRef.current = normalized;
+        setTextPickerHsv(hexToHsv(normalized));
+        if (onApplyDocStyle) {
+          onApplyDocStyle({ docTextColor: normalized });
+        }
+        return;
+      }
+    }
+    lastImmediateHexRef.current = null;
+  };
+
+  const commitTextHexInput = (rawVal: string) => {
+    const trimmed = rawVal.trim();
+    if (!trimmed) {
+      lastImmediateHexRef.current = null;
+      setTextHexError('');
+      setTextHexInput(normalizeHexColorInput(doc.docTextColor || '') || '');
+      return;
+    }
+    const normalized = normalizeHexColorInput(trimmed);
+    if (!normalized) {
+      lastImmediateHexRef.current = null;
+      setTextHexError('請輸入有效 HEX 色碼（如 #2862f6）');
+      return;
+    }
+    setTextHexError('');
+    setTextHexInput(normalized);
+    setTextPickerHsv(hexToHsv(normalized));
+    if (lastImmediateHexRef.current === normalized) {
+      lastImmediateHexRef.current = null;
+      return;
+    }
+    lastImmediateHexRef.current = null;
+    if (onApplyDocStyle) {
+      onApplyDocStyle({ docTextColor: normalized });
+    }
+  };
+
+  const handleTextNativeColorInput = (e: Event) => {
+    const val = (e.currentTarget as HTMLInputElement).value;
+    handleDocTextChange(val);
+  };
+
+  const safeDocTextColor = sanitizeCssColorValue(doc.docTextColor);
+  const normalizedDocTextColor = normalizeHexColorInput(safeDocTextColor || '');
+  const isCustomNonPresetColor = Boolean(
+    normalizedDocTextColor &&
+      !TEXT_COLOR_OPTIONS.some((tc) => tc.value.toLowerCase() === normalizedDocTextColor)
+  );
+  const activeTextPickerHex = hsvToHex(textPickerHsv.h, textPickerHsv.s, textPickerHsv.v);
 
   const handleDocCoverSelect = (url: string) => {
     const trimmed = (url || '').trim();
@@ -623,32 +929,36 @@ export function InspectorPanel({
       {/* 頂部四分頁標籤導航 (完全對齊圖 5 右側) */}
       <div class="nui-inspector-tabs-header">
         <button
+          type="button"
           class={`nui-inspector-tab-btn ${activeTab === 'insert' ? 'active' : ''}`}
           onClick={() => onTabChange('insert')}
         >
           插入
         </button>
         <button
+          type="button"
           class={`nui-inspector-tab-btn ${activeTab === 'format' ? 'active' : ''}`}
           onClick={() => onTabChange('format')}
         >
           格式
         </button>
         <button
+          type="button"
           class={`nui-inspector-tab-btn ${activeTab === 'style' ? 'active' : ''}`}
           onClick={() => onTabChange('style')}
         >
           樣式
         </button>
         <button
+          type="button"
           class={`nui-inspector-tab-btn ${activeTab === 'info' ? 'active' : ''}`}
           onClick={() => onTabChange('info')}
         >
           資訊
         </button>
         {onClose && (
-          <button class="nui-inspector-close-btn" onClick={onClose} title="關閉面板">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+          <button type="button" class="nui-inspector-close-btn" onClick={onClose} title="關閉面板" aria-label="關閉檢查器面板">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <line x1="18" y1="6" x2="6" y2="18" />
               <line x1="6" y1="6" x2="18" y2="18" />
             </svg>
@@ -1200,37 +1510,37 @@ export function InspectorPanel({
                   >
                     <s>S</s>
                   </button>
-                  <button class={`tool-btn ${isCode ? 'active' : ''}`} onClick={() => handleHeading('code')} title="程式碼區塊">{'</>'}</button>
+                  <button type="button" class={`tool-btn ${isCode ? 'active' : ''}`} onClick={() => handleHeading('code')} title="程式碼區塊" aria-label="程式碼區塊">{'</>'}</button>
                 </div>
                 <div class="tool-matrix-row">
-                  <button class={`tool-btn ${isTodo ? 'active' : ''}`} onClick={() => handleHeading('todo')} title="待辦清單">
-                    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <button type="button" class={`tool-btn ${isTodo ? 'active' : ''}`} onClick={() => handleHeading('todo')} title="待辦清單" aria-label="待辦清單">
+                    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                       <polyline points="9 11 12 14 22 4" />
                       <path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11" />
                     </svg>
                   </button>
-                  <button class={`tool-btn ${isQuote ? 'active' : ''}`} onClick={() => handleHeading('quote')} title="引用 / 折疊強調">
-                    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <button type="button" class={`tool-btn ${isQuote ? 'active' : ''}`} onClick={() => handleHeading('quote')} title="引用 / 折疊強調" aria-label="引用或折疊強調">
+                    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                       <polyline points="9 18 15 12 9 6" />
                     </svg>
                   </button>
-                  <button class={`tool-btn ${isBulletList ? 'active' : ''}`} onClick={() => handleHeading('list')} title="無序清單">•=</button>
-                  <button class={`tool-btn ${isOrderedList ? 'active' : ''}`} onClick={() => handleHeading('list', 1)} title="有序清單">1.=</button>
+                  <button type="button" class={`tool-btn ${isBulletList ? 'active' : ''}`} onClick={() => handleHeading('list')} title="無序清單" aria-label="無序清單">•=</button>
+                  <button type="button" class={`tool-btn ${isOrderedList ? 'active' : ''}`} onClick={() => handleHeading('list', 1)} title="有序清單" aria-label="有序清單">1.=</button>
                 </div>
                 <div class="tool-matrix-row tool-matrix-row--six">
-                  <button class="tool-btn" onClick={() => handleIndent(-1)} title="凸排 (減少縮排)">⇤</button>
-                  <button class="tool-btn" onClick={() => handleIndent(1)} title="縮排 (增加縮排)">⇥</button>
-                  <button class={`tool-btn ${activeAlign === 'left' ? 'active' : ''}`} onClick={() => handleAlign('left')} title="靠左對齊">
-                    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="15" y2="12"/><line x1="3" y1="18" x2="18" y2="18"/></svg>
+                  <button type="button" class="tool-btn" onClick={() => handleIndent(-1)} title="凸排 (減少縮排)" aria-label="減少縮排">⇤</button>
+                  <button type="button" class="tool-btn" onClick={() => handleIndent(1)} title="縮排 (增加縮排)" aria-label="增加縮排">⇥</button>
+                  <button type="button" class={`tool-btn ${activeAlign === 'left' ? 'active' : ''}`} onClick={() => handleAlign('left')} title="靠左對齊" aria-label="靠左對齊">
+                    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="15" y2="12"/><line x1="3" y1="18" x2="18" y2="18"/></svg>
                   </button>
-                  <button class={`tool-btn ${activeAlign === 'center' ? 'active' : ''}`} onClick={() => handleAlign('center')} title="置中對齊">
-                    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="6" y1="12" x2="18" y2="12"/><line x1="4" y1="18" x2="20" y2="18"/></svg>
+                  <button type="button" class={`tool-btn ${activeAlign === 'center' ? 'active' : ''}`} onClick={() => handleAlign('center')} title="置中對齊" aria-label="置中對齊">
+                    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="3" y1="6" x2="21" y2="6"/><line x1="6" y1="12" x2="18" y2="12"/><line x1="4" y1="18" x2="20" y2="18"/></svg>
                   </button>
-                  <button class={`tool-btn ${activeAlign === 'right' ? 'active' : ''}`} onClick={() => handleAlign('right')} title="靠右對齊">
-                    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="9" y1="12" x2="21" y2="12"/><line x1="6" y1="18" x2="21" y2="18"/></svg>
+                  <button type="button" class={`tool-btn ${activeAlign === 'right' ? 'active' : ''}`} onClick={() => handleAlign('right')} title="靠右對齊" aria-label="靠右對齊">
+                    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="3" y1="6" x2="21" y2="6"/><line x1="9" y1="12" x2="21" y2="12"/><line x1="6" y1="18" x2="21" y2="18"/></svg>
                   </button>
-                  <button class={`tool-btn ${activeAlign === 'justify' ? 'active' : ''}`} onClick={() => handleAlign('justify')} title="兩端對齊">
-                    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
+                  <button type="button" class={`tool-btn ${activeAlign === 'justify' ? 'active' : ''}`} onClick={() => handleAlign('justify')} title="兩端對齊" aria-label="兩端對齊">
+                    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
                   </button>
                 </div>
               </div>
@@ -1327,6 +1637,7 @@ export function InspectorPanel({
                         <input
                           ref={colorInputRef}
                           type="color"
+                          aria-label="選擇自訂文字顏色"
                           class="hidden-color-input"
                           onInput={handleCustomColor}
                           onChange={handleCustomColor}
@@ -1386,7 +1697,7 @@ export function InspectorPanel({
                 class="paper-card-mockup"
                 style={{
                   backgroundColor: doc.docBg || '#ffffff',
-                  color: doc.docTextColor || '#18181b',
+                  color: safeDocTextColor || '#18181b',
                   fontFamily:
                     activeFont === 'Serif'
                       ? 'Georgia, serif'
@@ -1529,16 +1840,29 @@ export function InspectorPanel({
               )}
 
               {/* 文字顏色行 */}
-              <div class="nui-style-setting-row">
+              <div class="nui-style-setting-row nui-text-color-row">
                 <span class="setting-title">文字顏色</span>
                 <div class="setting-right-controls">
                   <span
                     class="color-indicator-swatch"
-                    style={{ background: doc.docTextColor || '#18181b' }}
+                    style={{ background: safeDocTextColor || 'var(--gm-on-surface)' }}
+                    title={safeDocTextColor ? `目前文字顏色: ${safeDocTextColor}` : '目前文字顏色: 主題預設'}
                   />
                   <button
+                    type="button"
                     class="setting-add-btn"
-                    onClick={() => setShowTextPicker(!showTextPicker)}
+                    data-testid="style-text-color-toggle-btn"
+                    aria-expanded={showTextPicker}
+                    aria-label={showTextPicker ? '收合文字顏色選單' : '展開文字顏色選單'}
+                    onClick={() => {
+                      setShowTextPicker((prev) => {
+                        const next = !prev;
+                        if (!next) {
+                          setShowTextCustomPicker(false);
+                        }
+                        return next;
+                      });
+                    }}
                     title="挑選主要文字色彩"
                   >
                     {showTextPicker ? '✕' : '+'}
@@ -1547,16 +1871,192 @@ export function InspectorPanel({
               </div>
 
               {showTextPicker && (
-                <div class="inline-color-swatches-grid">
-                  {TEXT_COLOR_OPTIONS.map((tc) => (
+                <div
+                  class="nui-style-text-color-panel"
+                  data-testid="style-text-color-panel"
+                >
+                  <div class="nui-style-text-palette-grid">
+                    {TEXT_COLOR_OPTIONS.map((tc) => {
+                      const isSelected = normalizedDocTextColor === tc.value.toLowerCase();
+                      return (
+                        <button
+                          key={tc.value}
+                          type="button"
+                          class={`nui-style-text-swatch ${isSelected ? 'selected' : ''}`}
+                          data-testid={`style-text-swatch-${tc.value.slice(1)}`}
+                          data-color={tc.value}
+                          aria-label={tc.name}
+                          aria-pressed={isSelected}
+                          title={tc.name}
+                          style={{ backgroundColor: tc.value }}
+                          onClick={() => handleDocTextChange(tc.value)}
+                        />
+                      );
+                    })}
+
+                    <button
+                      type="button"
+                      class={`nui-style-text-picker-trigger ${showTextCustomPicker ? 'is-open' : ''} ${
+                        isCustomNonPresetColor ? 'has-custom-color' : ''
+                      }`}
+                      data-testid="style-text-color-picker-toggle"
+                      aria-expanded={showTextCustomPicker}
+                      aria-controls="nui-style-text-custom-picker"
+                      aria-label={showTextCustomPicker ? '收合自訂檢色器' : '展開自訂檢色器'}
+                      title={showTextCustomPicker ? '收合自訂檢色器' : '展開自訂檢色器'}
+                      onClick={() => setShowTextCustomPicker((prev) => !prev)}
+                    >
+                      <span class="nui-style-text-picker-trigger__core" aria-hidden="true">
+                        <svg
+                          width="12"
+                          height="12"
+                          viewBox="0 0 16 16"
+                          fill="none"
+                          stroke="#ffffff"
+                          stroke-width="2.4"
+                          stroke-linecap="round"
+                          stroke-linejoin="round"
+                        >
+                          <polyline points="4 6 8 10 12 6" />
+                        </svg>
+                      </span>
+                    </button>
+                  </div>
+
+                  {showTextCustomPicker && (
                     <div
-                      key={tc.name}
-                      class={`bg-swatch-item ${(doc.docTextColor || '#18181b') === tc.value ? 'selected' : ''}`}
-                      style={{ background: tc.value }}
-                      onClick={() => handleDocTextChange(tc.value)}
-                      title={tc.name}
-                    />
-                  ))}
+                      id="nui-style-text-custom-picker"
+                      class="nui-style-text-custom-picker"
+                      data-testid="style-text-color-custom-picker"
+                    >
+                      <div
+                        ref={textSvPadRef}
+                        role="slider"
+                        tabIndex={0}
+                        class="nui-color-sv-pad"
+                        data-testid="style-text-color-sv-pad"
+                        aria-label="飽和度與明度選色畫布"
+                        aria-valuemin={0}
+                        aria-valuemax={100}
+                        aria-valuenow={Math.round(textPickerHsv.s)}
+                        aria-valuetext={`${activeTextPickerHex}，飽和度 ${Math.round(
+                          textPickerHsv.s
+                        )}%，明度 ${Math.round(textPickerHsv.v)}%`}
+                        style={{
+                          backgroundColor: `hsl(${Math.round(textPickerHsv.h)}, 100%, 50%)`,
+                        }}
+                        onPointerDown={handleTextSvPointerDown}
+                        onPointerMove={handleTextSvPointerMove}
+                        onPointerUp={handleTextSvPointerUp}
+                        onPointerCancel={handleTextSvPointerUp}
+                        onClick={handleTextSvClick}
+                        onKeyDown={handleTextSvKeyDown}
+                      >
+                        <span
+                          class="nui-color-sv-thumb"
+                          style={{
+                            left: `${Math.min(100, Math.max(0, textPickerHsv.s))}%`,
+                            top: `${Math.min(100, Math.max(0, 100 - textPickerHsv.v))}%`,
+                            backgroundColor: activeTextPickerHex,
+                          }}
+                          aria-hidden="true"
+                        />
+                      </div>
+
+                      <input
+                        type="range"
+                        min="0"
+                        max="360"
+                        step="1"
+                        value={Math.round(textPickerHsv.h)}
+                        aria-label="色相"
+                        data-testid="style-text-color-hue-slider"
+                        class="nui-color-hue-slider"
+                        onInput={handleTextHueChange}
+                        onChange={handleTextHueChange}
+                      />
+
+                      <div class="nui-color-hex-row">
+                        <span
+                          class="nui-color-hex-preview"
+                          style={{ backgroundColor: activeTextPickerHex }}
+                          aria-hidden="true"
+                        />
+                        <input
+                          type="text"
+                          class={`nui-color-hex-input ${textHexError ? 'is-invalid' : ''}`}
+                          data-testid="style-text-color-hex-input"
+                          aria-label="HEX 色碼"
+                          aria-invalid={Boolean(textHexError)}
+                          maxLength={7}
+                          placeholder="#3b3e3f"
+                          value={textHexInput}
+                          onFocus={() => {
+                            isEditingTextHexRef.current = true;
+                          }}
+                          onInput={handleTextHexInputChange}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              commitTextHexInput((e.currentTarget as HTMLInputElement).value);
+                            }
+                          }}
+                          onBlur={(e) => {
+                            isEditingTextHexRef.current = false;
+                            commitTextHexInput((e.currentTarget as HTMLInputElement).value);
+                          }}
+                        />
+                        <label
+                          class="nui-color-native-trigger"
+                          title="開啟系統調色盤"
+                        >
+                          <svg
+                            width="14"
+                            height="14"
+                            viewBox="0 0 24 24"
+                            fill="none"
+                            stroke="currentColor"
+                            stroke-width="2"
+                            stroke-linecap="round"
+                            stroke-linejoin="round"
+                            aria-hidden="true"
+                          >
+                            <path d="m2 22 1-1h3l9-9" />
+                            <path d="M3 21v-3l9-9" />
+                            <path d="m15 6 3.4-3.4a2.1 2.1 0 1 1 3 3L18 9l.4.4a2.1 2.1 0 1 1-3 3l-3.8-3.8a2.1 2.1 0 1 1 3-3l.4.4Z" />
+                          </svg>
+                          <input
+                            type="color"
+                            class="nui-color-native-input"
+                            data-testid="style-text-color-native-input"
+                            aria-label="開啟系統調色盤"
+                            value={activeTextPickerHex}
+                            onInput={handleTextNativeColorInput}
+                            onChange={handleTextNativeColorInput}
+                          />
+                        </label>
+                        <button
+                          type="button"
+                          class="nui-color-reset-btn"
+                          data-testid="style-text-color-reset-btn"
+                          title="恢復主題預設文字顏色"
+                          onClick={handleDocTextReset}
+                        >
+                          重設
+                        </button>
+                      </div>
+
+                      {textHexError && (
+                        <div
+                          class="nui-color-hex-error"
+                          data-testid="style-text-color-hex-error"
+                          role="alert"
+                        >
+                          {textHexError}
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
               )}
             </div>
@@ -1607,6 +2107,7 @@ export function InspectorPanel({
                     <input
                       type="text"
                       placeholder="輸入圖片 URL (https://...)..."
+                      aria-label="自訂封面圖片網址"
                       value={customCoverInput}
                       onInput={(e) => setCustomCoverInput((e.target as HTMLInputElement).value)}
                       onKeyDown={(e) => {
@@ -1616,6 +2117,7 @@ export function InspectorPanel({
                       }}
                     />
                     <button
+                      type="button"
                       class="custom-cover-apply-btn"
                       onClick={() => customCoverInput.trim() && handleDocCoverSelect(customCoverInput.trim())}
                     >
@@ -1708,6 +2210,7 @@ export function InspectorPanel({
                 <label class="nui-toggle-switch">
                   <input
                     type="checkbox"
+                    aria-label="啟用寬頁模式"
                     checked={!!doc.fullWidth}
                     onChange={(e) => {
                       const checked = (e.target as HTMLInputElement).checked;
@@ -1839,10 +2342,10 @@ export function InspectorPanel({
                 class="nui-present-mode-overlay"
                 data-testid="nui-present-mode-overlay"
                 style={
-                  doc.docBg || doc.docTextColor
+                  doc.docBg || safeDocTextColor
                     ? ({
                         ...(doc.docBg ? { '--present-bg': doc.docBg } : {}),
-                        ...(doc.docTextColor ? { '--present-fg': doc.docTextColor } : {}),
+                        ...(safeDocTextColor ? { '--present-fg': safeDocTextColor } : {}),
                       } as any)
                     : undefined
                 }

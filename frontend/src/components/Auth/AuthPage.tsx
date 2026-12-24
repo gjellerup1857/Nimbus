@@ -2,7 +2,23 @@ import { h } from 'preact';
 import { useState, useEffect, useRef } from 'preact/hooks';
 import { ApiService } from '../../services/api';
 import { authNoticeMessage, setAuthSession } from '../../state/auth';
-import { GeminiSparkleIcon, CheckIcon } from '../Common/LineIcons';
+import { useEscapeKey } from '../../hooks/useEscapeKey';
+
+function AuthSparkleIcon() {
+  return (
+    <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+      <path d="M12 2L14.6 9.4L22 12L14.6 14.6L12 22L9.4 14.6L2 12L9.4 9.4L12 2Z" />
+    </svg>
+  );
+}
+
+function AuthCheckIcon() {
+  return (
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <polyline points="20 6 9 17 4 12" />
+    </svg>
+  );
+}
 
 declare global {
   interface ImportMeta {
@@ -14,6 +30,10 @@ declare global {
 }
 
 type SSOProvider = 'google' | 'apple' | 'microsoft';
+type LegalModalKind = 'terms' | 'privacy' | null;
+
+const GOOGLE_GSI_SCRIPT_SRC = 'https://accounts.google.com/gsi/client';
+let googleGsiLoadPromise: Promise<boolean> | null = null;
 
 function getGoogleClientId(): string {
   return String(import.meta.env?.VITE_GOOGLE_CLIENT_ID || '').trim();
@@ -31,6 +51,60 @@ function generateSsoNonce(): string {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
+/**
+ * 僅於使用者主動點擊「使用 Google 繼續」時才按需載入 Google Identity Services 腳本，
+ * 避免未登入首屏自動請求 gsi/status 在非授權 origin 觸發 HTTP 403 與 Console Error。
+ */
+function loadGoogleIdentityScriptOnDemand(): Promise<boolean> {
+  if (typeof window === 'undefined' || typeof document === 'undefined') {
+    return Promise.resolve(false);
+  }
+  const existingGoogle = (window as any).google;
+  if (existingGoogle?.accounts?.oauth2 || existingGoogle?.accounts?.id) {
+    return Promise.resolve(true);
+  }
+  if (googleGsiLoadPromise) {
+    return googleGsiLoadPromise;
+  }
+  googleGsiLoadPromise = new Promise<boolean>((resolve) => {
+    const existingScript = document.querySelector<HTMLScriptElement>(
+      `script[src="${GOOGLE_GSI_SCRIPT_SRC}"]`
+    );
+    if (existingScript) {
+      if ((window as any).google?.accounts) {
+        resolve(true);
+        return;
+      }
+      existingScript.addEventListener('load', () => resolve(Boolean((window as any).google?.accounts)), { once: true });
+      existingScript.addEventListener('error', () => {
+        googleGsiLoadPromise = null;
+        resolve(false);
+      }, { once: true });
+      return;
+    }
+
+    const script = document.createElement('script');
+    script.src = GOOGLE_GSI_SCRIPT_SRC;
+    script.async = true;
+    script.defer = true;
+    const timeoutId = window.setTimeout(() => {
+      googleGsiLoadPromise = null;
+      resolve(Boolean((window as any).google?.accounts));
+    }, 5000);
+    script.onload = () => {
+      window.clearTimeout(timeoutId);
+      resolve(Boolean((window as any).google?.accounts));
+    };
+    script.onerror = () => {
+      window.clearTimeout(timeoutId);
+      googleGsiLoadPromise = null;
+      resolve(false);
+    };
+    document.head.appendChild(script);
+  });
+  return googleGsiLoadPromise;
+}
+
 export function AuthPage() {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -39,13 +113,21 @@ export function AuthPage() {
   const [showPasswordText, setShowPasswordText] = useState(false);
   const [authError, setAuthError] = useState('');
   const [loading, setLoading] = useState(false);
+  const [legalModal, setLegalModal] = useState<LegalModalKind>(null);
   const popupWindowRef = useRef<Window | null>(null);
   const ssoNonceRef = useRef<string | null>(null);
   const googleClientIdRef = useRef<string>(getGoogleClientId());
   const authConfigPromiseRef = useRef<Promise<string> | null>(null);
   const oneTapInitializedRef = useRef<boolean>(false);
 
+  useEscapeKey(() => setLegalModal(null), legalModal !== null);
+
   const ensureRuntimeGoogleClientId = async (): Promise<string> => {
+    const buildTime = getGoogleClientId();
+    if (buildTime) {
+      googleClientIdRef.current = buildTime;
+      return buildTime;
+    }
     if (googleClientIdRef.current) {
       return googleClientIdRef.current;
     }
@@ -63,7 +145,7 @@ export function AuthPage() {
     return authConfigPromiseRef.current;
   };
 
-  // 初始化監聽來自 SSO 彈窗的回傳事件與 Google One Tap
+  // 僅監聽來自 SSO 彈窗的回傳事件（絕不在首屏 mount 自動拉取 gsi/client 或呼叫 prompt()）
   useEffect(() => {
     const handleAuthMessage = (event: MessageEvent) => {
       if (event.origin !== window.location.origin) return;
@@ -108,61 +190,11 @@ export function AuthPage() {
     };
 
     window.addEventListener('message', handleAuthMessage);
-
-    // 初始化 Google Identity Services (One Tap 輕量提示；優先使用建置期環境變數，否則自動向後端取得執行期公開 GOOGLE_CLIENT_ID)
-    let cancelled = false;
-    const initOneTapWithClientId = (clientId: string) => {
-      if (cancelled || !clientId || oneTapInitializedRef.current) return;
-      const google = (window as any).google;
-      if (google?.accounts?.id) {
-        try {
-          oneTapInitializedRef.current = true;
-          google.accounts.id.initialize({
-            client_id: clientId,
-            auto_select: false,
-            cancel_on_tap_outside: true,
-            callback: async (response: any) => {
-              if (response?.credential) {
-                setLoading(true);
-                setAuthError('');
-                authNoticeMessage.value = null;
-                try {
-                  const res = await ApiService.googleLogin(response.credential);
-                  if (res.code === 0 && res.data) {
-                    setAuthSession(res.data.token, res.data.user, res.data.workspaceId);
-                  } else {
-                    setAuthError(res.error || 'Google 憑證驗證失敗');
-                  }
-                } catch (err: any) {
-                  setAuthError(err.message || '連線 Google 驗證失敗');
-                } finally {
-                  setLoading(false);
-                }
-              }
-            },
-          });
-          google.accounts.id.prompt();
-        } catch (e) {
-          oneTapInitializedRef.current = false;
-          console.warn('[Google One Tap Init]', e);
-        }
-      }
-    };
-
-    const buildTimeClientId = getGoogleClientId();
-    if (buildTimeClientId) {
-      googleClientIdRef.current = buildTimeClientId;
-      initOneTapWithClientId(buildTimeClientId);
-    } else {
-      void ensureRuntimeGoogleClientId().then((resolved) => {
-        if (resolved) {
-          initOneTapWithClientId(resolved);
-        }
-      });
+    // 僅靜默預讀同源執行期 Google Client ID（絕不在首屏載入外部 gsi/client 或呼叫 prompt()）
+    if (!getGoogleClientId()) {
+      void ensureRuntimeGoogleClientId();
     }
-
     return () => {
-      cancelled = true;
       window.removeEventListener('message', handleAuthMessage);
       ssoNonceRef.current = null;
       popupWindowRef.current = null;
@@ -175,7 +207,6 @@ export function AuthPage() {
     if (e) e.preventDefault();
     if (!email.trim()) return;
 
-    // 若第一次輸入郵件且尚未展開密碼框，展開密碼輸入
     if (!showPasswordField) {
       setShowPasswordField(true);
       setAuthError('');
@@ -237,13 +268,16 @@ export function AuthPage() {
     popupWindowRef.current = popup;
   };
 
-  // 點擊第三方登入 (Google / Apple / Microsoft)
+  // 點擊第三方登入 (Google / Apple / Microsoft)：僅在真實互動時按需載入 GSI 並驗證
   const handleSSOClick = async (provider: SSOProvider) => {
     setAuthError('');
     authNoticeMessage.value = null;
 
     if (provider === 'google') {
-      const clientId = googleClientIdRef.current || (await ensureRuntimeGoogleClientId());
+      const clientId = await ensureRuntimeGoogleClientId();
+      if (clientId && !(window as any).google?.accounts) {
+        await loadGoogleIdentityScriptOnDemand();
+      }
       const google = (window as any).google;
 
       // 1. 若 Google 官方 oauth2 Client 可用，點擊直接拉起 Google 官方帳號選擇視窗
@@ -291,30 +325,56 @@ export function AuthPage() {
                 setAuthError(`Google 授權未完成: ${tokenResponse.error}`);
               }
             },
-            error_callback: (err: any) => {
-              console.warn('[Google OAuth Error Callback]', err);
+            error_callback: () => {
               openFallbackPopup('google');
             },
           });
 
           tokenClient.requestAccessToken();
           return;
-        } catch (err) {
-          console.warn('[Google OAuth Init Failed]', err);
+        } catch {
+          // 降級至帳號 ID 提示或輔助彈窗
         }
       }
 
-      // 2. 若 accounts.id 可用，嘗試調用 One Tap
+      // 2. 若 accounts.id 可用，按需初始化並調用帳號選擇提示
       if (clientId && google?.accounts?.id) {
         try {
+          if (!oneTapInitializedRef.current) {
+            oneTapInitializedRef.current = true;
+            google.accounts.id.initialize({
+              client_id: clientId,
+              auto_select: false,
+              cancel_on_tap_outside: true,
+              callback: async (response: any) => {
+                if (response?.credential) {
+                  setLoading(true);
+                  setAuthError('');
+                  authNoticeMessage.value = null;
+                  try {
+                    const res = await ApiService.googleLogin(response.credential);
+                    if (res.code === 0 && res.data) {
+                      setAuthSession(res.data.token, res.data.user, res.data.workspaceId);
+                    } else {
+                      setAuthError(res.error || 'Google 憑證驗證失敗');
+                    }
+                  } catch (err: any) {
+                    setAuthError(err.message || '連線 Google 驗證失敗');
+                  } finally {
+                    setLoading(false);
+                  }
+                }
+              },
+            });
+          }
           google.accounts.id.prompt((notification: any) => {
-            if (notification.isNotDisplayed() || notification.isSkippedMoment()) {
+            if (notification?.isNotDisplayed?.() || notification?.isSkippedMoment?.()) {
               openFallbackPopup('google');
             }
           });
           return;
-        } catch (err) {
-          console.warn('[Google ID Prompt Failed]', err);
+        } catch {
+          oneTapInitializedRef.current = false;
         }
       }
     }
@@ -324,7 +384,7 @@ export function AuthPage() {
   };
 
   return (
-    <div class="nui-auth-page">
+    <main class="nui-auth-page">
       {/* 雙主題柔和極光氛圍層（保留 .nui-auth-aurora 與 .aurora-grid-overlay 並降噪為溫潤微光） */}
       <div class="nui-auth-aurora" aria-hidden="true">
         <div class="aurora-glow aurora-glow--emerald" />
@@ -341,7 +401,15 @@ export function AuthPage() {
         {/* 左欄：品牌視覺與引導敘事 */}
         <div class="nui-auth-card__brand-col">
           <div class="nui-auth-logo-badge">
-            <img src="/logo.png" alt="Nraft" width="34" height="34" class="nui-auth-logo-img" />
+            <img
+              src="/logo.svg"
+              alt="Nraft.do Logo"
+              width="34"
+              height="34"
+              decoding="async"
+              {...({ fetchpriority: 'high' } as any)}
+              class="nui-auth-logo-img"
+            />
           </div>
 
           <div class="nui-auth-kicker">
@@ -406,19 +474,19 @@ export function AuthPage() {
           <ul class="nui-auth-highlights" aria-label="產品核心特色">
             <li>
               <span class="nui-auth-highlights__icon" aria-hidden="true">
-                <GeminiSparkleIcon size={15} />
+                <AuthSparkleIcon />
               </span>
               <span>語意知識圖譜與 AI 深度知識庫協作</span>
             </li>
             <li>
               <span class="nui-auth-highlights__icon" aria-hidden="true">
-                <CheckIcon size={14} />
+                <AuthCheckIcon />
               </span>
               <span>本地優先離線快取與即時雲端同步</span>
             </li>
             <li>
               <span class="nui-auth-highlights__icon" aria-hidden="true">
-                <CheckIcon size={14} />
+                <AuthCheckIcon />
               </span>
               <span>雙向連結筆記、任務排程與團隊共享空間</span>
             </li>
@@ -549,31 +617,139 @@ export function AuthPage() {
             </button>
           </div>
 
-          {/* 底部條款與安全宣告 */}
+          {/* 底部條款與安全宣告（實體可互動按鈕開啟條款說明，零假死連結） */}
           <div class="nui-auth-legal-footer">
             <p>
               點擊繼續即表示你同意我們的{' '}
-              <a href="#terms" onClick={(e) => e.preventDefault()}>
+              <button
+                type="button"
+                class="nui-auth-link"
+                style={{
+                  background: 'none',
+                  border: 'none',
+                  padding: 0,
+                  font: 'inherit',
+                  cursor: 'pointer',
+                  color: 'var(--gm-on-surface-variant)',
+                  textDecoration: 'underline',
+                  textUnderlineOffset: '2px',
+                }}
+                onClick={() => setLegalModal('terms')}
+              >
                 使用條款
-              </a>{' '}
+              </button>{' '}
               和{' '}
-              <a href="#privacy" onClick={(e) => e.preventDefault()}>
+              <button
+                type="button"
+                class="nui-auth-link"
+                style={{
+                  background: 'none',
+                  border: 'none',
+                  padding: 0,
+                  font: 'inherit',
+                  cursor: 'pointer',
+                  color: 'var(--gm-on-surface-variant)',
+                  textDecoration: 'underline',
+                  textUnderlineOffset: '2px',
+                }}
+                onClick={() => setLegalModal('privacy')}
+              >
                 隱私政策
-              </a>
+              </button>
             </p>
             <p class="recaptcha-notice">
-              此網站受 reCAPTCHA 保護，適用 Google{' '}
-              <a href="https://policies.google.com/terms" target="_blank" rel="noreferrer">
+              此網站受安全驗證保護，如使用 Google 登入則適用 Google{' '}
+              <a
+                href="https://policies.google.com/terms"
+                target="_blank"
+                rel="noopener noreferrer"
+              >
                 使用條款
               </a>{' '}
               和{' '}
-              <a href="https://policies.google.com/privacy" target="_blank" rel="noreferrer">
+              <a
+                href="https://policies.google.com/privacy"
+                target="_blank"
+                rel="noopener noreferrer"
+              >
                 隱私政策
               </a>
             </p>
           </div>
         </div>
       </div>
-    </div>
+
+      {/* 條款與隱私政策精簡說明彈窗 */}
+      {legalModal && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="nui-auth-legal-dialog-title"
+          onClick={() => setLegalModal(null)}
+          style={{
+            position: 'fixed',
+            inset: 0,
+            zIndex: 10000,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: '20px',
+            background: 'rgba(15, 23, 42, 0.45)',
+          }}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            style={{
+              width: 'min(480px, 100%)',
+              maxHeight: '80dvh',
+              overflowY: 'auto',
+              borderRadius: '20px',
+              padding: '24px 26px',
+              background: 'var(--gm-surface-elevated, #FFFFFF)',
+              color: 'var(--gm-on-surface, #1F1F1F)',
+              border: '1px solid var(--gm-outline-variant, rgba(15, 23, 42, 0.08))',
+              boxShadow: 'var(--gm-elevation-3)',
+              textAlign: 'left',
+            }}
+          >
+            <h2
+              id="nui-auth-legal-dialog-title"
+              style={{ margin: '0 0 12px', fontSize: '1.15rem', fontWeight: 700 }}
+            >
+              {legalModal === 'terms' ? 'Nraft.do 使用條款摘要' : 'Nraft.do 隱私權政策摘要'}
+            </h2>
+            {legalModal === 'terms' ? (
+              <div style={{ fontSize: '0.88rem', lineHeight: 1.65, color: 'var(--gm-on-surface-variant)' }}>
+                <p style={{ margin: '0 0 10px' }}>
+                  歡迎使用 Nraft.do 知識庫工作空間。您保有自己所建立筆記、附件與工作區資料的完整所有權。
+                </p>
+                <p style={{ margin: '0 0 10px' }}>
+                  請妥善保管帳號憑證與自訂 AI API 金鑰，並勿透過公開分享頁面發佈違法、侵權或惡意腳本內容。
+                </p>
+              </div>
+            ) : (
+              <div style={{ fontSize: '0.88rem', lineHeight: 1.65, color: 'var(--gm-on-surface-variant)' }}>
+                <p style={{ margin: '0 0 10px' }}>
+                  Nraft.do 採本地優先快取與加密工作區存取設計。我們僅儲存提供登入驗證、筆記同步與您主動設定之協作所需之最小必要資料。
+                </p>
+                <p style={{ margin: '0 0 10px' }}>
+                  您隨時可於工作區設定中匯出完整資料、撤銷公開分享連結或清除本地離線快取。
+                </p>
+              </div>
+            )}
+            <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: '18px' }}>
+              <button
+                type="button"
+                class="nui-auth-btn-primary"
+                style={{ width: 'auto', padding: '9px 20px', fontSize: '0.86rem' }}
+                onClick={() => setLegalModal(null)}
+              >
+                我知道了
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </main>
   );
 }

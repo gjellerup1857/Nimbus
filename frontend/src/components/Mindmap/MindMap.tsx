@@ -1,6 +1,19 @@
 import { h } from 'preact';
 import { useEffect, useRef, useState, useCallback } from 'preact/hooks';
-import * as d3 from 'd3';
+import {
+  select,
+  zoom as d3Zoom,
+  zoomIdentity,
+  hierarchy,
+  tree,
+  linkHorizontal,
+  pointer as d3Pointer,
+  transition as d3Transition,
+  type ZoomBehavior,
+} from 'd3';
+
+// 確保 d3-transition 註冊於 Selection.prototype，避免具名匯入樹搖時移除 .transition()
+void d3Transition;
 import { MindmapNode } from '../../types';
 import { truncateGraphLabel } from '../Graph/KnowledgeGraph';
 import { MindmapIcon, MaximizeIcon } from '../Common/LineIcons';
@@ -44,7 +57,7 @@ export function MindMap({ data, onDocClick }: MindMapProps) {
   const tooltipTitleRef = useRef<HTMLElement | null>(null);
   const tooltipHintRef = useRef<HTMLSpanElement | null>(null);
 
-  const zoomBehaviorRef = useRef<d3.ZoomBehavior<SVGSVGElement, unknown> | null>(null);
+  const zoomBehaviorRef = useRef<ZoomBehavior<SVGSVGElement, unknown> | null>(null);
   const fitViewRef = useRef<((animate?: boolean) => void) | null>(null);
   const expandAllRef = useRef<(() => void) | null>(null);
   const applyDensityRef = useRef<((nextDensity: MindMapDensity) => void) | null>(null);
@@ -105,7 +118,7 @@ export function MindMap({ data, onDocClick }: MindMapProps) {
       const nextH = Math.max(260, rawH || 640);
       viewportRef.current = { width: nextW, height: nextH };
       if (svgRef.current) {
-        const svgSel = d3.select(svgRef.current);
+        const svgSel = select(svgRef.current);
         svgSel.attr('viewBox', `0 0 ${nextW} ${nextH}`);
         svgSel.select('.nraft-graph-empty-text').attr('x', nextW / 2).attr('y', nextH / 2);
       }
@@ -156,7 +169,7 @@ export function MindMap({ data, onDocClick }: MindMapProps) {
     const width = viewportRef.current.width;
     const height = viewportRef.current.height;
 
-    const svgSelection = d3.select(svgRef.current);
+    const svgSelection = select(svgRef.current);
     svgSelection.selectAll('*').remove();
     svgSelection.attr('viewBox', `0 0 ${width} ${height}`);
 
@@ -180,8 +193,7 @@ export function MindMap({ data, onDocClick }: MindMapProps) {
     const nodesGroup = g.append('g').attr('class', 'nraft-mindmap-nodes');
 
     // 平移縮放支援（改由 zoom.transform 驅動，徹底消除初始偏移與拖曳跳動）
-    const zoom = d3
-      .zoom<SVGSVGElement, unknown>()
+    const zoom = d3Zoom<SVGSVGElement, unknown>()
       .scaleExtent([0.25, 3])
       .on('zoom', (event) => {
         if (event.sourceEvent) {
@@ -194,8 +206,8 @@ export function MindMap({ data, onDocClick }: MindMapProps) {
     zoomBehaviorRef.current = zoom;
     svgSelection.call(zoom);
 
-    const root = d3.hierarchy<any>(data);
-    const treeLayout = d3.tree<any>().nodeSize(DENSITY_NODE_SIZE[densityRef.current]);
+    const root = hierarchy<any>(data);
+    const treeLayout = tree<any>().nodeSize(DENSITY_NODE_SIZE[densityRef.current]);
 
     const getNodeKey = (d: any): string => {
       if (d._stableKey) return d._stableKey;
@@ -268,7 +280,7 @@ export function MindMap({ data, onDocClick }: MindMapProps) {
       const safeCenterY = rawAvailH > 0 ? topPad + rawAvailH / 2 : curH / 2;
       const tx = curW / 2 - midX * scale;
       const ty = safeCenterY - midY * scale;
-      const targetTransform = d3.zoomIdentity.translate(tx, ty).scale(scale);
+      const targetTransform = zoomIdentity.translate(tx, ty).scale(scale);
 
       if (hasFittedRealSizeRef.current) {
         lastFitWidthRef.current = curW;
@@ -307,7 +319,7 @@ export function MindMap({ data, onDocClick }: MindMapProps) {
           if (depth === 2) return 2.0;
           return 1.5;
         })
-        .attr('d', d3.linkHorizontal<any, any>().x((d) => d.y).y((d) => d.x));
+        .attr('d', linkHorizontal<any, any>().x((d) => d.y).y((d) => d.x));
 
       link.exit().remove();
 
@@ -337,12 +349,12 @@ export function MindMap({ data, onDocClick }: MindMapProps) {
         })
         .on('mouseenter', (event, d: any) => {
           if (!canvasRef.current) return;
-          const [x, y] = d3.pointer(event, canvasRef.current);
+          const [x, y] = d3Pointer(event, canvasRef.current);
           showTooltip(d.data.name || '未命名', d.data.type === 'doc' ? 'doc' : 'folder', x, y);
         })
         .on('mousemove', (event, d: any) => {
           if (!canvasRef.current) return;
-          const [x, y] = d3.pointer(event, canvasRef.current);
+          const [x, y] = d3Pointer(event, canvasRef.current);
           showTooltip(d.data.name || '未命名', d.data.type === 'doc' ? 'doc' : 'folder', x, y);
         })
         .on('mouseleave', () => hideTooltip());
@@ -382,7 +394,7 @@ export function MindMap({ data, onDocClick }: MindMapProps) {
       // 更新膠囊背景幾何（含折疊後 (+N) 寬度即時自適應）
       nodeMerged.each(function (d: any) {
         if (!isPillNode(d)) return;
-        const pillSel = d3.select(this).select<SVGRectElement>('rect.nraft-mindmap-pill');
+        const pillSel = select(this).select<SVGRectElement>('rect.nraft-mindmap-pill');
         if (pillSel.empty()) return;
         const isRoot = d.depth === 0;
         const hasLeftLabel = Boolean(d.children || d._children || isRoot);
@@ -451,7 +463,7 @@ export function MindMap({ data, onDocClick }: MindMapProps) {
   const handleZoomBy = useCallback((factor: number) => {
     if (!svgRef.current || !zoomBehaviorRef.current) return;
     userInteractedRef.current = true;
-    d3.select(svgRef.current).transition().duration(180).call(zoomBehaviorRef.current.scaleBy as any, factor);
+    select(svgRef.current).transition().duration(180).call(zoomBehaviorRef.current.scaleBy as any, factor);
   }, []);
 
   const handleFitView = useCallback(() => {

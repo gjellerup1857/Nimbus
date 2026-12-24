@@ -15,6 +15,11 @@ export const DEFAULT_MAX_RANGE_COLS = 1_000;
 export const DEFAULT_MAX_EVAL_STEPS = 5_000;
 export const MAX_ARITHMETIC_DEPTH = 64;
 
+const AGGREGATE_FN_CALL_RE = /\b(SUM|AVERAGE|COUNT|MIN|MAX)\(([^()]*)\)/gi;
+const PURE_SIGNED_NUMBER_RE = /^[+-]?\d+(?:\.\d+)?$/;
+const CELL_REF_GLOBAL_RE = /([A-Za-z]+\d+)/g;
+const SAFE_ARITH_EXPR_RE = /^[\d\s+\-*/.()]+$/;
+
 export interface FormulaEvalBudget {
   steps: number;
   maxSteps: number;
@@ -373,15 +378,16 @@ export function evaluateCell(
   if (!expr) return '';
 
   // 1. 非貪婪由內而外迭代展開所有聚合函數（支援複合算式如 =SUM(A1:A2)+SUM(B1:B2)、=SUM(A1:A2)*2 與巢狀函數）
-  const fnCallRegex = /\b(SUM|AVERAGE|COUNT|MIN|MAX)\(([^()]*)\)/gi;
   let maxDepth = 32;
   let fnError: string | null = null;
 
-  while (maxDepth-- > 0 && fnCallRegex.test(expr)) {
+  while (maxDepth-- > 0) {
+    AGGREGATE_FN_CALL_RE.lastIndex = 0;
+    if (!AGGREGATE_FN_CALL_RE.test(expr)) break;
     if (!consumeEvalStep(budget)) return '#ERR!';
-    fnCallRegex.lastIndex = 0;
+    AGGREGATE_FN_CALL_RE.lastIndex = 0;
     let replacedAny = false;
-    const nextExpr = expr.replace(fnCallRegex, (_, rawFnName: string, rawArgs: string) => {
+    const nextExpr = expr.replace(AGGREGATE_FN_CALL_RE, (_, rawFnName: string, rawArgs: string) => {
       if (fnError) return '0';
       replacedAny = true;
       const res = evaluateAggregateFunction(
@@ -408,14 +414,15 @@ export function evaluateCell(
   }
 
   // 若展開後已經是單純的數值結果，直接回傳保留聚合函數精確度（如 AVERAGE 兩位小數）
-  if (/^[+-]?\d+(?:\.\d+)?$/.test(expr.trim())) {
+  if (PURE_SIGNED_NUMBER_RE.test(expr.trim())) {
     return expr.trim();
   }
 
   // 2. 算術運算式：解析單元格引用並進行安全計算（遇 #CYCLE! / #ERR / #ERR! / #REF! 立即向上傳遞）
   try {
     let refError: string | null = null;
-    const resolvedExpr = expr.replace(/([A-Za-z]+\d+)/g, (_, ref) => {
+    CELL_REF_GLOBAL_RE.lastIndex = 0;
+    const resolvedExpr = expr.replace(CELL_REF_GLOBAL_RE, (_, ref) => {
       if (refError) return '0';
       const coord = parseCellRef(ref);
       if (!coord) return ref;
@@ -432,7 +439,7 @@ export function evaluateCell(
     if (refError) return refError;
 
     // 檢查是否只包含合法運算符與數字
-    if (!/^[\d\s+\-*/.()]+$/.test(resolvedExpr)) {
+    if (!SAFE_ARITH_EXPR_RE.test(resolvedExpr)) {
       return '#ERR';
     }
 

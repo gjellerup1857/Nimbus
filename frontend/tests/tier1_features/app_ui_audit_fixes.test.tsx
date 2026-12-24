@@ -34,6 +34,7 @@ import {
   sharedDocsCache,
   knownSubDocIds,
   resetWorkspaceDocCaches,
+  resetFolderReorderQueueForTest,
 } from '../../src/state/docs';
 import {
   activeView,
@@ -118,6 +119,7 @@ describe('全站前端應用層、任務日曆與 UI 巡檢缺陷回歸測試套
     currentDoc.value = null;
     currentDocRole.value = 'owner';
     resetWorkspaceDocCaches();
+    resetFolderReorderQueueForTest();
     activeView.value = 'explorer';
     activeFolderId.value = 'all';
     activeTag.value = null;
@@ -155,6 +157,7 @@ describe('全站前端應用層、任務日曆與 UI 巡檢缺陷回歸測試套
     if (typeof window !== 'undefined') {
       window.location.hash = '';
     }
+    resetFolderReorderQueueForTest();
     localStorage.clear();
     vi.restoreAllMocks();
   });
@@ -1407,22 +1410,28 @@ describe('全站前端應用層、任務日曆與 UI 巡檢缺陷回歸測試套
   });
 
   // =========================================================================
-  // #12-13: Sidebar 無重複 CreateWorkspaceModal，拖放重排同步所有變動 order
+  // #12-13: Sidebar 無重複 CreateWorkspaceModal，拖放重排走原子 reorderFolders 契約
   // =========================================================================
-  it('#12-13: Sidebar 點擊建立工作區僅設全域 Signal 不疊加雙彈窗，資料夾重排同步全部變動項目', async () => {
+  it('#12-13: Sidebar 點擊建立工作區僅設全域 Signal 不疊加雙彈窗，資料夾重排走原子 reorderFolders 並即時排序', async () => {
     const folders: Folder[] = [
-      { id: 'f-1', name: '資料夾一', order: 1 },
-      { id: 'f-2', name: '資料夾二', order: 2 },
-      { id: 'f-3', name: '資料夾三', order: 3 },
+      { id: 'f-1', name: '資料夾一', parentId: '', order: 1 },
+      { id: 'f-2', name: '資料夾二', parentId: '', order: 2 },
+      { id: 'f-3', name: '資料夾三', parentId: '', order: 3 },
     ];
     workspaceMeta.value = { workspaceId: 'ws-alpha', name: 'Alpha', folders, docMeta: {} };
     vi.spyOn(ApiService, 'listWorkspaces').mockResolvedValue([
       { id: 'ws-alpha', name: 'Alpha', type: 'personal' } as any,
     ]);
-    const updateFolderSpy = vi.spyOn(ApiService, 'updateFolder').mockImplementation(async (_ws, id, patch) => {
-      const f = folders.find((x) => x.id === id)!;
-      return { ...f, ...patch };
-    });
+    const updateFolderSpy = vi.spyOn(ApiService, 'updateFolder');
+    const reorderFoldersSpy = vi
+      .spyOn(ApiService, 'reorderFolders')
+      .mockImplementation(async (_ws, _parentId, orderedIds) => ({
+        status: 'ok',
+        folders: orderedIds.map((id, idx) => {
+          const orig = folders.find((x) => x.id === id)!;
+          return { ...orig, order: idx + 1 };
+        }),
+      }));
 
     await act(async () => {
       render(
@@ -1461,7 +1470,7 @@ describe('全站前端應用層、任務日曆與 UI 巡檢缺陷回歸測試套
       }
     }
 
-    // 2. 拖放資料夾三至資料夾一位置，f-3/f-1/f-2 三個 order 皆變動都必須呼叫 updateFolder
+    // 2. 拖放資料夾三至資料夾一上半區：改走單一原子端點 ApiService.reorderFolders，不發多筆併發 updateFolder
     const folderRows = Array.from(container.querySelectorAll('.nraft-sidebar__folder-row, .folder-item-row')).filter(
       (el) => el.getAttribute('draggable') === 'true'
     ) as HTMLElement[];
@@ -1470,21 +1479,41 @@ describe('全站前端應用層、任務日曆與 UI 巡檢缺陷回歸測試套
     expect(row1).toBeTruthy();
     expect(row3).toBeTruthy();
 
+    vi.spyOn(row1!, 'getBoundingClientRect').mockReturnValue({
+      x: 12,
+      y: 100,
+      top: 100,
+      left: 12,
+      width: 220,
+      height: 32,
+      bottom: 132,
+      right: 232,
+      toJSON: () => ({}),
+    } as DOMRect);
+
     await act(async () => {
       const dragStart = new Event('dragstart', { bubbles: true }) as any;
       dragStart.dataTransfer = { setData: vi.fn(), effectAllowed: 'move' };
       row3!.dispatchEvent(dragStart);
 
-      const dropEvt = new Event('drop', { bubbles: true }) as any;
+      const dragOver = new Event('dragover', { bubbles: true, cancelable: true }) as any;
+      dragOver.clientY = 104;
+      dragOver.dataTransfer = { getData: () => 'folder:f-3', dropEffect: 'move' };
+      row1!.dispatchEvent(dragOver);
+
+      const dropEvt = new Event('drop', { bubbles: true, cancelable: true }) as any;
+      dropEvt.clientY = 104;
       dropEvt.dataTransfer = { getData: () => 'folder:f-3' };
       row1!.dispatchEvent(dropEvt);
       await flushAsync(20);
     });
 
-    expect(updateFolderSpy).toHaveBeenCalledTimes(3);
-    expect(updateFolderSpy).toHaveBeenCalledWith('ws-alpha', 'f-3', { order: 1 });
-    expect(updateFolderSpy).toHaveBeenCalledWith('ws-alpha', 'f-1', { order: 2 });
-    expect(updateFolderSpy).toHaveBeenCalledWith('ws-alpha', 'f-2', { order: 3 });
+    // 驗證本地即時排序結果與新原子契約呼叫參數
+    expect(workspaceMeta.value?.folders.map((f) => f.id)).toEqual(['f-3', 'f-1', 'f-2']);
+    expect(workspaceMeta.value?.folders.map((f) => f.order)).toEqual([1, 2, 3]);
+    expect(reorderFoldersSpy).toHaveBeenCalledTimes(1);
+    expect(reorderFoldersSpy).toHaveBeenCalledWith('ws-alpha', '', ['f-3', 'f-1', 'f-2']);
+    expect(updateFolderSpy).not.toHaveBeenCalled();
   });
 
   // =========================================================================

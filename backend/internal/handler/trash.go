@@ -2,7 +2,6 @@ package handler
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
 	"sort"
 	"strings"
@@ -16,50 +15,128 @@ import (
 )
 
 // GetTrash 取得工作區中已軟刪除 (DeletedAt > 0) 的頂層文件與資料夾列表（排除隨父文件或刪塊產生的子頁 SubDoc）
+// 優先使用嵌入式 SQLite 索引（ListTrashedDocsMeta + QueryDocGraphMeta）避免全工作區逐檔掃描磁碟 docs/*.json。
 func (h *DocHandler) GetTrash(w http.ResponseWriter, r *http.Request) {
 	wsID := chi.URLParam(r, "ws")
+	if !isSafeDocID(wsID) {
+		writeErr(w, http.StatusBadRequest, "Invalid workspace ID")
+		return
+	}
 	userID := auth.GetUserID(r)
 
 	var wsRole, userEmail string
 	if userID != "" {
-		wsRole, userEmail, _ = GetWorkspaceUserRole(h.DataDir, userID, wsID)
+		wsRole, userEmail, _ = getWorkspaceUserRoleCached(h.DataDir, userID, wsID)
 	}
 
 	unlock := h.rLockWorkspace(wsID)
 	defer unlock()
 
-	metaPath := h.getMetaPath(wsID)
-
-	var meta model.WorkspaceMeta
-	_ = storage.ReadJSON(metaPath, &meta)
-
+	cachedMeta, _ := readMetaCached(h.DataDir, wsID)
+	var docMeta map[string]model.DocSummary
+	var folders []model.Folder
 	if userID != "" {
-		filtered, allowed := FilterMetaForUser(h.DataDir, wsID, wsRole, userEmail, meta)
-		if !allowed {
-			http.Error(w, `{"error":"Forbidden: 您沒有此工作區垃圾桶的檢視權限"}`, http.StatusForbidden)
-			return
+		if wsRole == "owner" || wsRole == "editor" || wsRole == "viewer" {
+			if cachedMeta != nil {
+				docMeta = cachedMeta.meta.DocMeta
+				folders = cachedMeta.meta.Folders
+			}
+		} else {
+			var metaView model.WorkspaceMeta
+			if cachedMeta != nil {
+				metaView = cachedMeta.meta
+			}
+			filtered, allowed := FilterMetaForUser(h.DataDir, wsID, wsRole, userEmail, metaView)
+			if !allowed {
+				writeErr(w, http.StatusForbidden, "Forbidden: 您沒有此工作區垃圾桶的檢視權限")
+				return
+			}
+			docMeta = filtered.DocMeta
+			folders = filtered.Folders
 		}
-		meta = filtered
+	} else if cachedMeta != nil {
+		docMeta = cachedMeta.meta.DocMeta
+		folders = cachedMeta.meta.Folders
 	}
 
-	// 收集工作區內所有文檔引用的 subDocId（含舊版未標記 IsSubDoc/ParentDocID 的歷史子頁）
+	// 1. 優先以 SQLite ListTrashedDocsMeta() + sub_doc_refs 反查表取代全工作區磁碟與全表掃描：
+	//    - 被其他已軟刪父文檔引用的子頁直接從 indexedTrashed.SubDocIDs 收集（僅 O(K_trash)）
+	//    - 被活躍父文檔引用的子頁僅針對候選垃圾桶項目以 idx.IsSubDocReferencedByOther 做 O(1) 索引反查
 	referencedSubIDs := make(map[string]bool)
-	for docID := range meta.DocMeta {
-		if !isSafeDocID(docID) {
-			continue
-		}
-		var d model.Document
-		if storage.ReadJSON(h.getDocPath(wsID, docID), &d) == nil {
-			for _, subID := range extractBlockSubDocIDs(d) {
-				referencedSubIDs[subID] = true
+	indexReady := false
+	var idx *storage.WorkspaceIndex
+	var indexedTrashed []storage.DocGraphMetaRow
+	if wsIdx, err := storage.GetWorkspaceIndex(h.DataDir, wsID); err == nil {
+		if trashedRows, tErr := wsIdx.ListTrashedDocsMeta(); tErr == nil {
+			indexReady = true
+			idx = wsIdx
+			indexedTrashed = trashedRows
+			for _, row := range trashedRows {
+				for _, subID := range row.SubDocIDs {
+					referencedSubIDs[subID] = true
+				}
 			}
 		}
 	}
 
+	// 僅在 SQLite 索引不可用時才退回磁碟掃描
+	if !indexReady {
+		for docID := range docMeta {
+			if !isSafeDocID(docID) {
+				continue
+			}
+			var d model.Document
+			if storage.ReadJSON(h.getDocPath(wsID, docID), &d) == nil {
+				for _, subID := range extractBlockSubDocIDs(d) {
+					referencedSubIDs[subID] = true
+				}
+			}
+		}
+	}
+
+	isReferencedByActiveParent := func(docID string) bool {
+		if referencedSubIDs[docID] {
+			return true
+		}
+		if indexReady && idx != nil {
+			if ref, indexed, err := idx.IsSubDocReferencedByOther(docID, nil); err == nil && indexed {
+				return ref
+			}
+		}
+		return false
+	}
+
 	var trashDocs []model.DocSummary
-	for docID, summary := range meta.DocMeta {
-		if summary.DeletedAt > 0 && !summary.IsSubDoc && strings.TrimSpace(summary.ParentDocID) == "" && !referencedSubIDs[docID] {
-			trashDocs = append(trashDocs, summary)
+	addedTrash := make(map[string]bool)
+
+	// 優先以 SQLite ListTrashedDocsMeta() 結果對應 docMeta
+	for _, row := range indexedTrashed {
+		if row.IsSubDoc || strings.TrimSpace(row.ParentDocID) != "" || isReferencedByActiveParent(row.DocID) {
+			continue
+		}
+		summary, exists := docMeta[row.DocID]
+		if !exists {
+			continue
+		}
+		if summary.IsSubDoc || strings.TrimSpace(summary.ParentDocID) != "" {
+			continue
+		}
+		summaryCopy := cloneDocSummary(summary)
+		if summaryCopy.DeletedAt == 0 {
+			summaryCopy.DeletedAt = row.DeletedAt
+		}
+		trashDocs = append(trashDocs, summaryCopy)
+		addedTrash[row.DocID] = true
+	}
+
+	// 補齊僅記錄於 docMeta 中的軟刪除項目（相容純 meta.json 歷史/測試資料）
+	for docID, summary := range docMeta {
+		if addedTrash[docID] {
+			continue
+		}
+		if summary.DeletedAt > 0 && !summary.IsSubDoc && strings.TrimSpace(summary.ParentDocID) == "" && !isReferencedByActiveParent(docID) {
+			trashDocs = append(trashDocs, cloneDocSummary(summary))
+			addedTrash[docID] = true
 		}
 	}
 
@@ -74,7 +151,7 @@ func (h *DocHandler) GetTrash(w http.ResponseWriter, r *http.Request) {
 	})
 
 	var trashFolders []model.Folder
-	for _, f := range meta.Folders {
+	for _, f := range folders {
 		if f.DeletedAt > 0 {
 			trashFolders = append(trashFolders, f)
 		}
@@ -95,13 +172,9 @@ func (h *DocHandler) GetTrash(w http.ResponseWriter, r *http.Request) {
 		trashFolders = []model.Folder{}
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]interface{}{
-		"code": 0,
-		"data": map[string]interface{}{
-			"docs":    trashDocs,
-			"folders": trashFolders,
-		},
+	writeOK(w, map[string]interface{}{
+		"docs":    trashDocs,
+		"folders": trashFolders,
 	})
 }
 
@@ -169,14 +242,7 @@ func (h *DocHandler) RestoreDoc(w http.ResponseWriter, r *http.Request) {
 		summary.UpdatedAt = nowMs
 		meta.DocMeta[docID] = summary
 	} else if docExists {
-		meta.DocMeta[docID] = model.DocSummary{
-			ID:         doc.ID,
-			FolderID:   doc.FolderID,
-			Title:      doc.Title,
-			OwnerEmail: doc.OwnerEmail,
-			UpdatedAt:  nowMs,
-			DeletedAt:  0,
-		}
+		meta.DocMeta[docID] = docSummaryFromDocument(&doc, "")
 	}
 
 	// 2.5 級聯還原父文件目前區塊仍引用著的子孫 SubDocs（鎖內零網路 I/O，收集鎖外 R2 任務）
@@ -184,7 +250,7 @@ func (h *DocHandler) RestoreDoc(w http.ResponseWriter, r *http.Request) {
 	restoredSubDocIDs, restoredSubDocs := h.restoreSubDocsLocalLocked(wsID, referencedSubIDs, activeFolders, docID, &meta)
 
 	meta.UpdatedAt = nowMs
-	_ = storage.WriteJSONAtomic(metaPath, meta)
+	_ = writeWorkspaceMetaAtomic(h.DataDir, wsID, meta)
 
 	// 3. 恢復知識圖譜 (Graph) 與 index.sqlite 索引（含已還原之子孫）
 	if docExists {
@@ -210,29 +276,15 @@ func (h *DocHandler) RestoreDoc(w http.ResponseWriter, r *http.Request) {
 	if h.R2Publisher != nil && ownerEmail != "" {
 		r2Pub := h.R2Publisher
 		if docExists {
-			oldF1, oldF2 := oldDocFolder, oldSummaryFolder
-			dispatchR2Job(h.R2Queue, "doc:"+wsID+":"+docID, func(ctx context.Context) error {
-				syncErr := r2Pub.SyncWorkspaceDoc(ctx, ownerEmail, wsID, docSnap.FolderID, docID, docSnap)
-				logR2SyncErr("SyncWorkspaceDoc", wsID, docID, syncErr)
-				if syncErr == nil {
-					deleteDocOldR2Keys(ctx, r2Pub, ownerEmail, wsID, docID, docSnap.FolderID, false, oldF1, oldF2, "root")
-				}
-				return syncErr
-			})
+			dispatchDocR2Sync(h.R2Queue, r2Pub, ownerEmail, wsID, docSnap, oldDocFolder, oldSummaryFolder, "root")
 		}
 		for _, subDoc := range restoredSubDocs {
-			subSnap := subDoc
-			dispatchR2Job(h.R2Queue, "doc:"+wsID+":"+subSnap.ID, func(ctx context.Context) error {
-				err := r2Pub.SyncWorkspaceDoc(ctx, ownerEmail, wsID, subSnap.FolderID, subSnap.ID, subSnap)
-				logR2SyncErr("SyncWorkspaceDoc", wsID, subSnap.ID, err)
-				return err
-			})
+			dispatchDocR2Sync(h.R2Queue, r2Pub, ownerEmail, wsID, subDoc)
 		}
 		dispatchWorkspaceMetaR2Sync(h.R2Queue, r2Pub, h.DataDir, wsID, ownerEmail)
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]interface{}{
+	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"code":              0,
 		"message":           "restored",
 		"data":              doc,
@@ -298,6 +350,7 @@ func (h *DocHandler) PurgeTrashDoc(w http.ResponseWriter, r *http.Request) {
 		}
 
 		_ = storage.DeleteFile(docPath)
+		unregisterDocLocation(h.DataDir, wsID, targetID)
 
 		var docPtr *model.Document
 		if docExists {
@@ -327,7 +380,7 @@ func (h *DocHandler) PurgeTrashDoc(w http.ResponseWriter, r *http.Request) {
 	}
 
 	meta.UpdatedAt = time.Now().UnixMilli()
-	_ = storage.WriteJSONAtomic(metaPath, meta)
+	_ = writeWorkspaceMetaAtomic(h.DataDir, wsID, meta)
 
 	// 3. 徹底清理 Graph 圖譜與 index.sqlite 索引
 	graphPath := h.getGraphPath(wsID)
@@ -352,8 +405,7 @@ func (h *DocHandler) PurgeTrashDoc(w http.ResponseWriter, r *http.Request) {
 		job()
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]interface{}{
+	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"code":            0,
 		"message":         "permanently purged",
 		"purgedSubDocIds": purgedSubIDs,
@@ -364,6 +416,10 @@ func (h *DocHandler) PurgeTrashDoc(w http.ResponseWriter, r *http.Request) {
 // 所有 R2 清理全面移出工作區寫鎖並採限流並發 / Write-Behind 執行
 func (h *DocHandler) EmptyTrash(w http.ResponseWriter, r *http.Request) {
 	wsID := chi.URLParam(r, "ws")
+	if !isSafeDocID(wsID) {
+		writeErr(w, http.StatusBadRequest, "Invalid workspace ID")
+		return
+	}
 
 	unlock := h.lockWorkspace(wsID)
 
@@ -404,6 +460,7 @@ func (h *DocHandler) EmptyTrash(w http.ResponseWriter, r *http.Request) {
 			candidateAttIDs = append(candidateAttIDs, extractDocAttachmentIDs(doc)...)
 		}
 		_ = storage.DeleteFile(docPath)
+		unregisterDocLocation(h.DataDir, wsID, targetID)
 
 		var docPtr *model.Document
 		if docExists {
@@ -434,7 +491,7 @@ func (h *DocHandler) EmptyTrash(w http.ResponseWriter, r *http.Request) {
 	}
 
 	meta.UpdatedAt = time.Now().UnixMilli()
-	_ = storage.WriteJSONAtomic(metaPath, meta)
+	_ = writeWorkspaceMetaAtomic(h.DataDir, wsID, meta)
 
 	if len(graphRemoveIDs) > 0 {
 		graphPath := h.getGraphPath(wsID)
@@ -493,8 +550,7 @@ func (h *DocHandler) EmptyTrash(w http.ResponseWriter, r *http.Request) {
 		job()
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]interface{}{
+	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"code":            0,
 		"message":         "trash emptied",
 		"purgedDocIds":    purgedIDs,

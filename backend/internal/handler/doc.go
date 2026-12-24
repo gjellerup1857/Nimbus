@@ -86,22 +86,25 @@ func (h *DocHandler) getDocPath(wsID, docID string) string {
 // GetMeta 取得工作區元資料、資料夾樹與檔案列表
 func (h *DocHandler) GetMeta(w http.ResponseWriter, r *http.Request) {
 	wsID := chi.URLParam(r, "ws")
+	if !isSafeDocID(wsID) {
+		writeErr(w, http.StatusBadRequest, "Invalid workspace ID")
+		return
+	}
 	userID := auth.GetUserID(r)
 
-	// 先在無鎖狀態下解析使用者對工作區之角色（GetWorkspaceUserRole 內部自行以全域鎖安全讀寫，避免讀鎖內重入寫鎖死鎖）
+	// 先在無鎖狀態下解析使用者對工作區之角色（命中 UserCache + MetaCache，避免讀鎖內重入寫鎖死鎖）
 	var wsRole, userEmail string
 	if userID != "" {
-		wsRole, userEmail, _ = GetWorkspaceUserRole(h.DataDir, userID, wsID)
+		wsRole, userEmail, _ = getWorkspaceUserRoleCached(h.DataDir, userID, wsID)
 	}
 
-	metaPath := h.getMetaPath(wsID)
-	var meta model.WorkspaceMeta
 	rUnlock := h.rLockWorkspace(wsID)
-	readErr := storage.ReadJSON(metaPath, &meta)
+	meta, readErr := readMetaCopyCached(h.DataDir, wsID)
 	rUnlock()
 
 	if readErr != nil {
 		wUnlock := h.lockWorkspace(wsID)
+		metaPath := h.getMetaPath(wsID)
 		if err := storage.ReadJSON(metaPath, &meta); err != nil {
 			meta = model.WorkspaceMeta{
 				WorkspaceID: wsID,
@@ -109,28 +112,27 @@ func (h *DocHandler) GetMeta(w http.ResponseWriter, r *http.Request) {
 				Folders:     []model.Folder{},
 				DocMeta:     make(map[string]model.DocSummary),
 			}
-			_ = storage.WriteJSONAtomic(metaPath, meta)
+			_ = writeWorkspaceMetaAtomic(h.DataDir, wsID, meta)
+			invalidateWorkspaceDirCache(h.DataDir)
 		}
 		wUnlock()
 	}
 
-	unlock := h.rLockWorkspace(wsID)
-	defer unlock()
-
-	// 確保過濾掉任何歷史遺留的「根目錄」資料夾實體以及軟刪除 (DeletedAt > 0) 的資料夾
-	var cleanFolders []model.Folder
+	// 確保過濾掉任何歷史遺留的「根目錄」資料夾實體以及軟刪除 (DeletedAt > 0) 的資料夾，並依穩定順序輸出
+	cleanFolders := make([]model.Folder, 0, len(meta.Folders))
 	for _, f := range meta.Folders {
-		if f.ID != "folder-root" && f.Name != "根目錄" && f.DeletedAt == 0 {
+		if isActiveRealFolder(f) {
 			cleanFolders = append(cleanFolders, f)
 		}
 	}
+	sortFoldersStable(cleanFolders)
 	meta.Folders = cleanFolders
 
 	// 若請求經過身分驗證，依使用者權限過濾可見的資料夾與文章
 	if userID != "" {
 		filtered, allowed := FilterMetaForUser(h.DataDir, wsID, wsRole, userEmail, meta)
 		if !allowed {
-			http.Error(w, `{"error":"Forbidden: 您沒有此工作區的檢視權限"}`, http.StatusForbidden)
+			writeErr(w, http.StatusForbidden, "Forbidden: 您沒有此工作區的檢視權限")
 			return
 		}
 		meta = filtered
@@ -138,7 +140,7 @@ func (h *DocHandler) GetMeta(w http.ResponseWriter, r *http.Request) {
 
 	// 常規目錄樹排除已軟刪除 (DeletedAt > 0) 的文件
 	if meta.DocMeta != nil {
-		activeDocs := make(map[string]model.DocSummary)
+		activeDocs := make(map[string]model.DocSummary, len(meta.DocMeta))
 		for id, summary := range meta.DocMeta {
 			if summary.DeletedAt == 0 {
 				activeDocs[id] = summary
@@ -147,33 +149,16 @@ func (h *DocHandler) GetMeta(w http.ResponseWriter, r *http.Request) {
 		meta.DocMeta = activeDocs
 	}
 
-	// 一律清空內部邀請與撤銷治理欄位，禁止對外暴露
-	meta.ActiveInviteTokens = nil
-	meta.RevokedInviteTokens = nil
-	meta.MemberRevokedAfter = nil
-
-	// 雙重縱深防線：對 viewer 與非工作區成員（wsRole == ""）嚴格脫敏敏感設定、金鑰與成員名單
-	if wsRole == "" {
-		meta.Settings = model.WorkspaceSettings{}
-		meta.Members = nil
-	} else if wsRole == "viewer" {
-		meta.Settings.AIKey = ""
-		meta.Settings.CFAPIToken = ""
-		if len(meta.Settings.CustomPlugins) > 0 {
-			sanitizedPlugins := make([]model.CustomPluginManifest, len(meta.Settings.CustomPlugins))
-			copy(sanitizedPlugins, meta.Settings.CustomPlugins)
-			for i := range sanitizedPlugins {
-				sanitizedPlugins[i].WebhookSecret = ""
-			}
-			meta.Settings.CustomPlugins = sanitizedPlugins
-		}
+	// 一律清空內部邀請與撤銷治理欄位，並依角色縱深脫敏敏感設定、金鑰與成員名單
+	if userID != "" {
+		meta = sanitizeWorkspaceMetaForRole(meta, wsRole)
+	} else {
+		meta.ActiveInviteTokens = nil
+		meta.RevokedInviteTokens = nil
+		meta.MemberRevokedAfter = nil
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]interface{}{
-		"code": 0,
-		"data": meta,
-	})
+	writeOK(w, meta)
 }
 
 // GetDoc 取得指定文件詳細內容並附帶反向連結（防禦性對齊 doc.FolderID 與 meta.DocMeta，避免分裂腦進入編輯器）
@@ -206,8 +191,8 @@ func (h *DocHandler) GetDoc(w http.ResponseWriter, r *http.Request) {
 
 	// 查閱反向連結文檔的標題與權威 FolderID（跳過已軟刪除文檔，並對非工作區成員嚴格過濾權限與脫敏 PII）
 	var backlinks []model.DocSummary
-	var meta model.WorkspaceMeta
-	if storage.ReadJSON(h.getMetaPath(wsID), &meta) == nil {
+	if cachedMeta, err := readMetaCached(h.DataDir, wsID); err == nil && cachedMeta != nil {
+		meta := &cachedMeta.meta
 		for _, blkID := range backlinkIDs {
 			if !isSafeDocID(blkID) {
 				continue
@@ -216,6 +201,7 @@ func (h *DocHandler) GetDoc(w http.ResponseWriter, r *http.Request) {
 			if !ok || summary.DeletedAt > 0 {
 				continue
 			}
+			summary = cloneDocSummary(summary)
 			if userID != "" && wsRole == "" {
 				var srcDoc model.Document
 				if storage.ReadJSON(h.getDocPath(wsID, blkID), &srcDoc) != nil || srcDoc.DeletedAt > 0 {
@@ -229,28 +215,222 @@ func (h *DocHandler) GetDoc(w http.ResponseWriter, r *http.Request) {
 			}
 			backlinks = append(backlinks, summary)
 		}
-		doc.FolderID = resolveAuthoritativeDocFolderID(&meta, docID, doc.FolderID)
+		doc.FolderID = resolveAuthoritativeDocFolderID(meta, docID, doc.FolderID)
 	} else {
 		doc.FolderID = normalizeFolderID(doc.FolderID)
 	}
 
 	effectiveRole := GetDocUserRole(wsRole, userEmail, doc)
 
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]interface{}{
-		"code": 0,
-		"data": map[string]interface{}{
-			"document":  doc,
-			"backlinks": backlinks,
-			"role":      effectiveRole,
-		},
+	writeOK(w, map[string]interface{}{
+		"document":  doc,
+		"backlinks": backlinks,
+		"role":      effectiveRole,
 	})
+}
+
+// normalizeInlineTag 正規化標籤名稱：去除前後空白與所有前導井字號（與前端 inlineTags.ts 100% 對齊）
+func normalizeInlineTag(raw string) string {
+	return strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(raw), "#"))
+}
+
+// isHashTagInlineSpace 判斷字元是否為行內標籤邊界空白（對齊 Go RE2 \s 排除換行後之字元集）
+func isHashTagInlineSpace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\f' || b == '\r'
+}
+
+type inlineTagSegment struct {
+	text    string
+	isSpace bool
+	removed bool
+}
+
+// removeInlineTagFromLine 於單行內精準移除完全匹配 `#<cleanTarget>` 的獨立標籤 token，
+// 僅匹配位於行首或空白字元後、且後接空白字元或行尾的 token，同時自然吸收相鄰多餘空白。
+func removeInlineTagFromLine(line string, targetToken string) (string, bool) {
+	if line == "" || targetToken == "" {
+		return line, false
+	}
+
+	hasCR := strings.HasSuffix(line, "\r")
+	body := line
+	if hasCR {
+		body = strings.TrimSuffix(line, "\r")
+	}
+
+	// 將單行切分為交替的空白段與非空白段
+	segs := make([]inlineTagSegment, 0, 8)
+	matched := false
+	for i := 0; i < len(body); {
+		isSp := isHashTagInlineSpace(body[i])
+		j := i + 1
+		for j < len(body) && isHashTagInlineSpace(body[j]) == isSp {
+			j++
+		}
+		segText := body[i:j]
+		rem := !isSp && segText == targetToken
+		if rem {
+			matched = true
+		}
+		segs = append(segs, inlineTagSegment{
+			text:    segText,
+			isSpace: isSp,
+			removed: rem,
+		})
+		i = j
+	}
+
+	if !matched {
+		return line, false
+	}
+
+	// 1. 夾在兩個待移除標籤之間的空白段一併移除（確保連續重複如 "#AI #AI" 徹底清空）
+	for i := 1; i+1 < len(segs); i++ {
+		if segs[i].isSpace && segs[i-1].removed && segs[i+1].removed {
+			segs[i].removed = true
+		}
+	}
+
+	// 2. 處理每一個連續移除區塊左右緊鄰的空白段，避免產生雙重空格或行首／行尾殘留空白
+	for i := 0; i < len(segs); {
+		if !segs[i].removed {
+			i++
+			continue
+		}
+		start := i
+		for i < len(segs) && segs[i].removed {
+			i++
+		}
+		end := i // [start, end) 為連續移除區間
+
+		leftSpaceIdx := -1
+		if start > 0 && segs[start-1].isSpace && !segs[start-1].removed {
+			leftSpaceIdx = start - 1
+		}
+		rightSpaceIdx := -1
+		if end < len(segs) && segs[end].isSpace && !segs[end].removed {
+			rightSpaceIdx = end
+		}
+
+		// 檢查區間左側與右側是否仍存在未移除的非空白 token
+		hasLeftWord := false
+		for k := start - 1; k >= 0; k-- {
+			if !segs[k].removed && !segs[k].isSpace {
+				hasLeftWord = true
+				break
+			}
+		}
+		hasRightWord := false
+		for k := end; k < len(segs); k++ {
+			if !segs[k].removed && !segs[k].isSpace {
+				hasRightWord = true
+				break
+			}
+		}
+
+		switch {
+		case hasLeftWord && hasRightWord:
+			// 兩側皆有保留文字：保留左側單一分隔空白，吸收右側重複空白
+			if rightSpaceIdx != -1 {
+				segs[rightSpaceIdx].removed = true
+			}
+		case hasLeftWord && !hasRightWord:
+			// 僅左側有保留文字（標籤位於行尾）：吸收其前導與尾隨空白
+			if leftSpaceIdx != -1 {
+				segs[leftSpaceIdx].removed = true
+			}
+			if rightSpaceIdx != -1 {
+				segs[rightSpaceIdx].removed = true
+			}
+		case !hasLeftWord && hasRightWord:
+			// 僅右側有保留文字（標籤位於行首或縮排後）：保留前導縮排，吸收標籤與文字間的空白
+			if rightSpaceIdx != -1 {
+				segs[rightSpaceIdx].removed = true
+			}
+		default:
+			// 整行僅剩標籤與空白：清空整行
+			if leftSpaceIdx != -1 {
+				segs[leftSpaceIdx].removed = true
+			}
+			if rightSpaceIdx != -1 {
+				segs[rightSpaceIdx].removed = true
+			}
+		}
+	}
+
+	var b strings.Builder
+	b.Grow(len(line))
+	for _, seg := range segs {
+		if !seg.removed {
+			b.WriteString(seg.text)
+		}
+	}
+	if hasCR {
+		b.WriteByte('\r')
+	}
+	return b.String(), true
+}
+
+// removeInlineTagFromContent 從區塊文字中精準移除所有獨立的 `#<targetTag>` 標籤 token，
+// 完整保留換行結構、URL #anchor、標題 `# `、黏著字元 `foo#tag` 與前綴相似標籤（如 #AI2 / #AI工具）。
+func removeInlineTagFromContent(content string, targetTag string) string {
+	cleanTarget := normalizeInlineTag(targetTag)
+	if content == "" || cleanTarget == "" {
+		return content
+	}
+	targetToken := "#" + cleanTarget
+	if !strings.Contains(content, targetToken) {
+		return content
+	}
+
+	lines := strings.Split(content, "\n")
+	changed := false
+	for i, line := range lines {
+		updated, lineChanged := removeInlineTagFromLine(line, targetToken)
+		if lineChanged {
+			lines[i] = updated
+			changed = true
+		}
+	}
+	if !changed {
+		return content
+	}
+	return strings.Join(lines, "\n")
+}
+
+// removeInlineTagFromBlocks 純函式：遍歷區塊列表移除目標內文 `#標籤`，絕不原地修改輸入切片。
+func removeInlineTagFromBlocks(blocks []model.Block, targetTag string) ([]model.Block, bool) {
+	cleanTarget := normalizeInlineTag(targetTag)
+	if len(blocks) == 0 || cleanTarget == "" {
+		return blocks, false
+	}
+
+	var updated []model.Block
+	changed := false
+	for i, blk := range blocks {
+		if blk.Content == "" {
+			continue
+		}
+		nextContent := removeInlineTagFromContent(blk.Content, cleanTarget)
+		if nextContent != blk.Content {
+			if !changed {
+				updated = make([]model.Block, len(blocks))
+				copy(updated, blocks)
+				changed = true
+			}
+			updated[i].Content = nextContent
+		}
+	}
+	if !changed {
+		return blocks, false
+	}
+	return updated, true
 }
 
 // isIgnoredInlineTag 排除純數字與常見十六進位色碼（例如 #123、#fff、#ffffff、#ef4444），
 // 同時保留一般英文單字標籤（例如 #add、#bad、#cafe）。
 func isIgnoredInlineTag(rawTag string) bool {
-	tag := strings.TrimSpace(strings.TrimLeft(rawTag, "#"))
+	tag := normalizeInlineTag(rawTag)
 	if tag == "" {
 		return true
 	}
@@ -460,53 +640,7 @@ func (h *DocHandler) SaveDoc(w http.ResponseWriter, r *http.Request) {
 		}
 
 		isSingleDocCollab := userID != "" && wsRole != "owner" && wsRole != "editor" && !strings.EqualFold(existingDoc.OwnerEmail, userEmail)
-		if isSingleDocCollab {
-			// 單篇外部協作者 / link_edit 不得竄改文件的擁有者、協作者名單、權限模式、公開設定或歸屬結構
-			doc.OwnerEmail = existingDoc.OwnerEmail
-			doc.Collaborators = existingDoc.Collaborators
-			doc.CollaborationMode = existingDoc.CollaborationMode
-			doc.PublicSlug = existingDoc.PublicSlug
-			doc.PublicURL = existingDoc.PublicURL
-			doc.IsPublic = existingDoc.IsPublic
-			doc.IsSubDoc = existingDoc.IsSubDoc
-			doc.ParentDocID = existingDoc.ParentDocID
-			doc.DeletedAt = existingDoc.DeletedAt
-		} else {
-			if strings.TrimSpace(doc.PublicSlug) == "" && existingDoc.PublicSlug != "" {
-				doc.PublicSlug = existingDoc.PublicSlug
-				doc.PublicURL = existingDoc.PublicURL
-				if !doc.IsPublic {
-					doc.IsPublic = existingDoc.IsPublic
-				}
-			} else if !doc.IsPublic && existingDoc.IsPublic {
-				// 既有已公開文件在一般自動存檔時維持公開（取消公開須走明確 Unpublish API）
-				doc.IsPublic = true
-			}
-			if doc.OwnerEmail == "" && existingDoc.OwnerEmail != "" {
-				doc.OwnerEmail = existingDoc.OwnerEmail
-			}
-			if doc.Collaborators == nil && len(existingDoc.Collaborators) > 0 {
-				doc.Collaborators = existingDoc.Collaborators
-			}
-			if doc.CollaborationMode == "" && existingDoc.CollaborationMode != "" {
-				doc.CollaborationMode = existingDoc.CollaborationMode
-			}
-			if !doc.IsSubDoc && existingDoc.IsSubDoc {
-				doc.IsSubDoc = existingDoc.IsSubDoc
-			}
-			if doc.ParentDocID == "" && existingDoc.ParentDocID != "" {
-				doc.ParentDocID = existingDoc.ParentDocID
-			}
-			if doc.DeletedAt == 0 && existingDoc.DeletedAt != 0 {
-				doc.DeletedAt = existingDoc.DeletedAt
-			}
-		}
-		if doc.CreatedAt == 0 && existingDoc.CreatedAt != 0 {
-			doc.CreatedAt = existingDoc.CreatedAt
-		}
-		if doc.Order == 0 && existingDoc.Order != 0 {
-			doc.Order = existingDoc.Order
-		}
+		mergeExistingDocFields(&doc, &existingDoc, isSingleDocCollab)
 		doc.Revision = existingDoc.Revision + 1
 	} else {
 		// 建立全新文件時阻斷搶註已存在於其他工作區的 docID，防止跨租戶公開分享連結劫持
@@ -592,12 +726,13 @@ func (h *DocHandler) SaveDoc(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// 儲存文檔檔案
+	// 儲存文檔檔案並更新全域位置索引
 	if err := storage.WriteJSONAtomic(h.getDocPath(wsID, docID), doc); err != nil {
 		unlock()
-		http.Error(w, `{"error":"Failed to save document file"}`, http.StatusInternalServerError)
+		writeErr(w, http.StatusInternalServerError, "Failed to save document file")
 		return
 	}
+	registerDocLocation(h.DataDir, wsID, docID)
 
 	// 若變更了 PublicSlug，在鎖內驗證歸屬並安全清理本地舊檔案，鎖外分派 R2 清理
 	if oldSlug != "" && oldSlug != doc.PublicSlug {
@@ -618,14 +753,19 @@ func (h *DocHandler) SaveDoc(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// 同步更新元資料、圖譜與嵌入式 index.sqlite
-	h.SyncMetaAndGraph(wsID, doc, excerpt)
-	if parentJobs := h.syncSubDocTitleToParent(wsID, doc, existingDoc.Title, excerpt); len(parentJobs) > 0 {
+	// 鎖內共用單一 meta 實例同步更新元資料、圖譜、子頁與嵌入式 index.sqlite，收斂為單次 Write-Through 寫盤
+	if existingMeta.WorkspaceID == "" {
+		existingMeta.WorkspaceID = wsID
+	}
+	h.applyMetaAndGraphLocked(wsID, &existingMeta, doc, excerpt)
+	if parentJobs := h.syncSubDocTitleToParentWithMetaLocked(wsID, &existingMeta, doc, existingDoc.Title, excerpt); len(parentJobs) > 0 {
 		postR2Jobs = append(postR2Jobs, parentJobs...)
 	}
-	// 級聯處理刪塊移除的 SubDoc（軟刪除防孤兒）與 Undo 復原的 SubDoc（自動還原）；鎖內零網路 I/O
-	deletedSubDocIDs, restoredSubDocIDs, subR2Jobs := h.reconcileSavedDocSubDocsLocked(wsID, doc, hadExistingDoc, oldSubDocIDs)
+	deletedSubDocIDs, restoredSubDocIDs, subR2Jobs := h.reconcileSavedDocSubDocsWithMetaLocked(wsID, &existingMeta, doc, hadExistingDoc, oldSubDocIDs)
 	postR2Jobs = append(postR2Jobs, subR2Jobs...)
+
+	existingMeta.UpdatedAt = time.Now().UnixMilli()
+	_ = writeWorkspaceMetaAtomic(h.DataDir, wsID, existingMeta)
 
 	docSnap := doc
 	needDeleteOldFolder := hadExistingDoc && (oldRawFolderID != doc.FolderID || oldFolderID != doc.FolderID)
@@ -649,21 +789,15 @@ func (h *DocHandler) SaveDoc(w http.ResponseWriter, r *http.Request) {
 		job()
 	}
 	if h.R2Publisher != nil && ownerEmail != "" {
-		r2Pub := h.R2Publisher
-		oldRawCopy, oldNormCopy := oldRawFolderID, oldFolderID
-		dispatchR2Job(h.R2Queue, "doc:"+wsID+":"+docID, func(ctx context.Context) error {
-			syncErr := r2Pub.SyncWorkspaceDoc(ctx, ownerEmail, wsID, docSnap.FolderID, docID, docSnap)
-			logR2SyncErr("SyncWorkspaceDoc", wsID, docID, syncErr)
-			if syncErr == nil && needDeleteOldFolder {
-				deleteDocOldR2Keys(ctx, r2Pub, ownerEmail, wsID, docID, docSnap.FolderID, false, oldRawCopy, oldNormCopy, "root")
-			}
-			return syncErr
-		})
-		dispatchWorkspaceMetaR2Sync(h.R2Queue, r2Pub, h.DataDir, wsID, ownerEmail)
+		if needDeleteOldFolder {
+			dispatchDocR2Sync(h.R2Queue, h.R2Publisher, ownerEmail, wsID, docSnap, oldRawFolderID, oldFolderID, "root")
+		} else {
+			dispatchDocR2Sync(h.R2Queue, h.R2Publisher, ownerEmail, wsID, docSnap)
+		}
+		dispatchWorkspaceMetaR2Sync(h.R2Queue, h.R2Publisher, h.DataDir, wsID, ownerEmail)
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]interface{}{
+	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"code":              0,
 		"data":              doc,
 		"deletedSubDocIds":  deletedSubDocIDs,
@@ -788,6 +922,7 @@ func (h *DocHandler) QuickCreateDoc(w http.ResponseWriter, r *http.Request) {
 	}
 
 	_ = storage.WriteJSONAtomic(h.getDocPath(wsID, docID), doc)
+	registerDocLocation(h.DataDir, wsID, docID)
 	h.SyncMetaAndGraph(wsID, doc, "")
 
 	syncEmail := ownerEmail
@@ -798,20 +933,11 @@ func (h *DocHandler) QuickCreateDoc(w http.ResponseWriter, r *http.Request) {
 	unlock()
 
 	if h.R2Publisher != nil && syncEmail != "" {
-		r2Pub := h.R2Publisher
-		dispatchR2Job(h.R2Queue, "doc:"+wsID+":"+docID, func(ctx context.Context) error {
-			err := r2Pub.SyncWorkspaceDoc(ctx, syncEmail, wsID, docSnap.FolderID, docID, docSnap)
-			logR2SyncErr("SyncWorkspaceDoc", wsID, docID, err)
-			return err
-		})
-		dispatchWorkspaceMetaR2Sync(h.R2Queue, r2Pub, h.DataDir, wsID, syncEmail)
+		dispatchDocR2Sync(h.R2Queue, h.R2Publisher, syncEmail, wsID, docSnap)
+		dispatchWorkspaceMetaR2Sync(h.R2Queue, h.R2Publisher, h.DataDir, wsID, syncEmail)
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]interface{}{
-		"code": 0,
-		"data": doc,
-	})
+	writeOK(w, doc)
 }
 
 // stageLocalPublicDocLocked 在已持有工作區鎖時驗證 Slug 歸屬、渲染並原子寫入本機公開靜態 HTML（零網路 I/O），
@@ -1037,8 +1163,12 @@ func (h *DocHandler) dispatchBatchDocR2Cleanup(wsID, wsOwnerEmail string, meta m
 // BatchDeleteDocs 單次原子批量軟刪除多篇文件（單工作區鎖 + 單次 Meta/Graph/Index 寫入 + 鎖外並發/非同步 R2 清理）
 func (h *DocHandler) BatchDeleteDocs(w http.ResponseWriter, r *http.Request) {
 	wsID := chi.URLParam(r, "ws")
+	if !isSafeDocID(wsID) {
+		writeErr(w, http.StatusBadRequest, "Invalid workspace ID")
+		return
+	}
 	if role, ok := r.Context().Value(WorkspaceRoleKey).(string); ok && role == "viewer" {
-		http.Error(w, `{"error":"Forbidden: viewer cannot delete documents"}`, http.StatusForbidden)
+		writeErr(w, http.StatusForbidden, "Forbidden: viewer cannot delete documents")
 		return
 	}
 
@@ -1104,7 +1234,7 @@ func (h *DocHandler) BatchDeleteDocs(w http.ResponseWriter, r *http.Request) {
 	var wsOwnerEmail string
 	if len(deletedDocIDs) > 0 {
 		meta.UpdatedAt = nowMs
-		_ = storage.WriteJSONAtomic(metaPath, meta)
+		_ = writeWorkspaceMetaAtomic(h.DataDir, wsID, meta)
 
 		if len(graphRemoveIDs) > 0 {
 			graphPath := h.getGraphPath(wsID)
@@ -1123,8 +1253,7 @@ func (h *DocHandler) BatchDeleteDocs(w http.ResponseWriter, r *http.Request) {
 		h.dispatchBatchDocR2Cleanup(wsID, wsOwnerEmail, metaSnap, r2Queue)
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]interface{}{
+	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"code":             0,
 		"message":          "batch-soft-deleted",
 		"deletedDocIds":    deletedDocIDs,
@@ -1136,6 +1265,10 @@ func (h *DocHandler) BatchDeleteDocs(w http.ResponseWriter, r *http.Request) {
 func (h *DocHandler) DeleteDoc(w http.ResponseWriter, r *http.Request) {
 	wsID := chi.URLParam(r, "ws")
 	docID := chi.URLParam(r, "id")
+	if !isSafeDocID(wsID) || !isSafeDocID(docID) {
+		writeErr(w, http.StatusBadRequest, "Invalid workspace or document ID")
+		return
+	}
 
 	unlock := h.lockWorkspace(wsID)
 
@@ -1152,12 +1285,12 @@ func (h *DocHandler) DeleteDoc(w http.ResponseWriter, r *http.Request) {
 	cascadedSubIDs, found := h.softDeleteDocCoreLocked(wsID, docID, nowMs, &meta, graphRemoveIDs, nil, &r2Queue)
 	if !found {
 		unlock()
-		http.Error(w, `{"error":"Document not found"}`, http.StatusNotFound)
+		writeErr(w, http.StatusNotFound, "Document not found")
 		return
 	}
 
 	meta.UpdatedAt = nowMs
-	_ = storage.WriteJSONAtomic(metaPath, meta)
+	_ = writeWorkspaceMetaAtomic(h.DataDir, wsID, meta)
 
 	graphPath := h.getGraphPath(wsID)
 	var graph model.GraphData
@@ -1174,65 +1307,19 @@ func (h *DocHandler) DeleteDoc(w http.ResponseWriter, r *http.Request) {
 		h.dispatchBatchDocR2Cleanup(wsID, ownerEmail, metaSnap, r2Queue)
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]interface{}{
+	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"code":             0,
 		"message":          "soft-deleted",
 		"deletedSubDocIds": cascadedSubIDs,
 	})
 }
 
-func (h *DocHandler) SyncMetaAndGraph(wsID string, doc model.Document, excerpt string) {
-	// 1. 更新 Meta
-	metaPath := h.getMetaPath(wsID)
-	var meta model.WorkspaceMeta
-	_ = storage.ReadJSON(metaPath, &meta)
+// applyMetaAndGraphLocked 在已持鎖且已持有單一 meta 實例時更新記憶體 meta、index.sqlite 與 graph.json（不重複讀寫 meta.json）
+func (h *DocHandler) applyMetaAndGraphLocked(wsID string, meta *model.WorkspaceMeta, doc model.Document, excerpt string) {
 	if meta.DocMeta == nil {
 		meta.DocMeta = make(map[string]model.DocSummary)
 	}
-	meta.DocMeta[doc.ID] = model.DocSummary{
-		ID:                doc.ID,
-		FolderID:          doc.FolderID,
-		Title:             doc.Title,
-		OwnerEmail:        doc.OwnerEmail,
-		Collaborators:     doc.Collaborators,
-		CollaborationMode: doc.CollaborationMode,
-		CreatedAt:         doc.CreatedAt,
-		UpdatedAt:         doc.UpdatedAt,
-		IsPublic:          doc.IsPublic,
-		PublicSlug:        doc.PublicSlug,
-		PublicURL:         doc.PublicURL,
-		Excerpt:           excerpt,
-		Tags:              doc.Tags,
-		CoverImage:        doc.CoverImage,
-		CoverURL:          doc.CoverURL,
-		Icon:              doc.Icon,
-		PageStyle:         doc.PageStyle,
-		DocBg:             doc.DocBg,
-		DocCardBg:         doc.DocCardBg,
-		DocTextColor:      doc.DocTextColor,
-		DocFont:           doc.DocFont,
-		DividerStyle:      doc.DividerStyle,
-		ThemePreset:       doc.ThemePreset,
-		FullWidth:         doc.FullWidth,
-		Order:             doc.Order,
-		DeletedAt:         doc.DeletedAt,
-		IsTask:            doc.IsTask,
-		TaskChecked:       doc.TaskChecked,
-		TaskCanceled:      doc.TaskCanceled,
-		TaskCategory:      doc.TaskCategory,
-		TaskSchedule:      doc.TaskSchedule,
-		TaskDueDate:       doc.TaskDueDate,
-		TaskReminder:      doc.TaskReminder,
-		TaskFlag:          doc.TaskFlag,
-		ParentDocID:       doc.ParentDocID,
-		IsSubDoc:          doc.IsSubDoc,
-		Revision:          doc.Revision,
-		DailyDate:         doc.DailyDate,
-		TaskStatus:        doc.TaskStatus,
-		TaskScheduledISO:  doc.TaskScheduledISO,
-		TaskDueISO:        doc.TaskDueISO,
-	}
+	meta.DocMeta[doc.ID] = docSummaryFromDocument(&doc, excerpt)
 
 	// 維護嵌入在當前文件內的已知卡片與子頁 (SubDocs) 歸屬：
 	// 僅針對本身已經標記為子頁或已指向有效父頁的文件執行維護，嚴格禁止藉由任意 subDocId 將同工作區獨立頂層文件劫持隱藏或剔出圖譜。
@@ -1257,8 +1344,6 @@ func (h *DocHandler) SyncMetaAndGraph(wsID string, doc model.Document, excerpt s
 			meta.DocMeta[subDocID] = subSummary
 		}
 	}
-	meta.UpdatedAt = time.Now().UnixMilli()
-	_ = storage.WriteJSONAtomic(metaPath, meta)
 
 	// 同步增量更新嵌入式 index.sqlite
 	syncDocToIndex(h.DataDir, wsID, doc, meta.OwnerEmail)
@@ -1278,12 +1363,10 @@ func (h *DocHandler) SyncMetaAndGraph(wsID string, doc model.Document, excerpt s
 		return
 	}
 
-	// 若本次儲存將某些文件標記為子頁/卡片，從 graph.json 一併剔除避免殘留
 	if len(embeddedSubIDSet) > 0 {
 		removeDocIDsFromGraph(&graph, embeddedSubIDSet)
 	}
 
-	// 節點維護
 	nodeFound := false
 	for i, n := range graph.Nodes {
 		if n.ID == doc.ID {
@@ -1303,7 +1386,6 @@ func (h *DocHandler) SyncMetaAndGraph(wsID string, doc model.Document, excerpt s
 		})
 	}
 
-	// 連線維護：剔除原源為 doc.ID 的連線，並過濾指向任務／子頁／已刪除文件的無效連線
 	var preservedLinks []model.GraphLink
 	for _, l := range graph.Links {
 		if l.Source != doc.ID {
@@ -1329,7 +1411,6 @@ func (h *DocHandler) SyncMetaAndGraph(wsID string, doc model.Document, excerpt s
 	}
 	graph.Links = preservedLinks
 
-	// 重新計算反向關聯表
 	backlinksMap := make(map[string][]string)
 	for _, l := range graph.Links {
 		backlinksMap[l.Target] = append(backlinksMap[l.Target], l.Source)
@@ -1339,11 +1420,24 @@ func (h *DocHandler) SyncMetaAndGraph(wsID string, doc model.Document, excerpt s
 	_ = storage.WriteJSONAtomic(graphPath, graph)
 }
 
+func (h *DocHandler) SyncMetaAndGraph(wsID string, doc model.Document, excerpt string) {
+	metaPath := h.getMetaPath(wsID)
+	var meta model.WorkspaceMeta
+	_ = storage.ReadJSON(metaPath, &meta)
+	h.applyMetaAndGraphLocked(wsID, &meta, doc, excerpt)
+	meta.UpdatedAt = time.Now().UnixMilli()
+	_ = writeWorkspaceMetaAtomic(h.DataDir, wsID, meta)
+}
+
 // CreateFolder 建立新資料夾
 func (h *DocHandler) CreateFolder(w http.ResponseWriter, r *http.Request) {
 	wsID := chi.URLParam(r, "ws")
+	if !isSafeDocID(wsID) {
+		writeErr(w, http.StatusBadRequest, "Invalid workspace ID")
+		return
+	}
 	if role, ok := r.Context().Value(WorkspaceRoleKey).(string); ok && role == "viewer" {
-		http.Error(w, `{"error":"Forbidden: viewer cannot create folders"}`, http.StatusForbidden)
+		writeErr(w, http.StatusForbidden, "Forbidden: viewer cannot create folders")
 		return
 	}
 
@@ -1365,21 +1459,17 @@ func (h *DocHandler) CreateFolder(w http.ResponseWriter, r *http.Request) {
 	var meta model.WorkspaceMeta
 	_ = storage.ReadJSON(metaPath, &meta)
 
-	req.ParentID = normalizeFolderID(req.ParentID)
+	req.ParentID = normalizeFolderParentID(req.ParentID)
 	// 若指定了 ParentID，驗證該父資料夾是否存在且未軟刪除
-	if req.ParentID != "" {
-		parentExists := false
-		for _, f := range meta.Folders {
-			if f.ID == req.ParentID && f.DeletedAt == 0 {
-				parentExists = true
-				break
-			}
-		}
-		if !parentExists {
-			unlock()
-			http.Error(w, `{"error":"Parent folder does not exist"}`, http.StatusBadRequest)
-			return
-		}
+	if req.ParentID != "" && !isValidActiveFolder(&meta, req.ParentID) {
+		unlock()
+		http.Error(w, `{"error":"Parent folder does not exist"}`, http.StatusBadRequest)
+		return
+	}
+
+	folderOrder := req.Order
+	if !hasValidPositiveOrder(folderOrder) {
+		folderOrder = nextFolderOrderLocked(meta.Folders, req.ParentID, "")
 	}
 
 	folderID := "folder-" + uuid.New().String()[:8]
@@ -1389,11 +1479,16 @@ func (h *DocHandler) CreateFolder(w http.ResponseWriter, r *http.Request) {
 		ParentID: req.ParentID,
 		Icon:     strings.TrimSpace(req.Icon),
 		Color:    strings.TrimSpace(req.Color),
-		Order:    req.Order,
+		Order:    folderOrder,
 	}
 	meta.Folders = append(meta.Folders, newFolder)
+	sortFoldersStable(meta.Folders)
 	meta.UpdatedAt = time.Now().UnixMilli()
-	_ = storage.WriteJSONAtomic(metaPath, meta)
+	if err := writeWorkspaceMetaAtomic(h.DataDir, wsID, meta); err != nil {
+		unlock()
+		writeErr(w, http.StatusInternalServerError, "Failed to save new folder")
+		return
+	}
 	ownerEmail := ResolveWorkspaceOwnerEmail(h.DataDir, wsID)
 
 	// 鎖內零網路 I/O：先釋放工作區寫鎖再分派 R2 同步
@@ -1453,14 +1548,18 @@ func collectFolderSubtreeIDs(folders []model.Folder, rootFolderID string) []stri
 func (h *DocHandler) DeleteFolder(w http.ResponseWriter, r *http.Request) {
 	wsID := chi.URLParam(r, "ws")
 	folderID := chi.URLParam(r, "id")
-
-	if role, ok := r.Context().Value(WorkspaceRoleKey).(string); ok && role == "viewer" {
-		http.Error(w, `{"error":"Forbidden: viewer cannot delete folders"}`, http.StatusForbidden)
+	if !isSafeDocID(wsID) {
+		writeErr(w, http.StatusBadRequest, "Invalid workspace ID")
 		return
 	}
 
-	if folderID == "folder-root" || folderID == "" {
-		http.Error(w, `{"error":"Cannot delete root folder"}`, http.StatusBadRequest)
+	if role, ok := r.Context().Value(WorkspaceRoleKey).(string); ok && role == "viewer" {
+		writeErr(w, http.StatusForbidden, "Forbidden: viewer cannot delete folders")
+		return
+	}
+
+	if folderID == "folder-root" || folderID == "" || !isSafeDocID(folderID) {
+		writeErr(w, http.StatusBadRequest, "Cannot delete root folder")
 		return
 	}
 
@@ -1576,7 +1675,7 @@ func (h *DocHandler) DeleteFolder(w http.ResponseWriter, r *http.Request) {
 			}
 
 			meta.UpdatedAt = nowMs
-			_ = storage.WriteJSONAtomic(metaPath, meta)
+			_ = writeWorkspaceMetaAtomic(h.DataDir, wsID, meta)
 			h.updateGraphNodesFolderLocked(wsID, movedFolderByDocID)
 
 			if len(graphRemoveIDs) > 0 {
@@ -1629,7 +1728,7 @@ func (h *DocHandler) DeleteFolder(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			meta.UpdatedAt = nowMs
-			_ = storage.WriteJSONAtomic(metaPath, meta)
+			_ = writeWorkspaceMetaAtomic(h.DataDir, wsID, meta)
 			h.updateGraphNodesFolderLocked(wsID, movedFolderByDocID)
 		}
 	}
@@ -1644,16 +1743,8 @@ func (h *DocHandler) DeleteFolder(w http.ResponseWriter, r *http.Request) {
 		}
 		if ownerEmail != "" {
 			for _, mv := range movedDocsForR2 {
-				mvCopy := mv
-				dispatchR2Job(h.R2Queue, "doc:"+wsID+":"+mvCopy.doc.ID, func(ctx context.Context) error {
-					syncErr := r2Pub.SyncWorkspaceDoc(ctx, ownerEmail, wsID, "", mvCopy.doc.ID, mvCopy.doc)
-					logR2SyncErr("SyncWorkspaceDoc", wsID, mvCopy.doc.ID, syncErr)
-					if syncErr == nil {
-						oldCandidates := append([]string{mvCopy.oldFolderID}, mvCopy.extraOldPaths...)
-						deleteDocOldR2Keys(ctx, r2Pub, ownerEmail, wsID, mvCopy.doc.ID, "", false, oldCandidates...)
-					}
-					return syncErr
-				})
+				oldCandidates := append([]string{mv.oldFolderID}, mv.extraOldPaths...)
+				dispatchDocR2Sync(h.R2Queue, r2Pub, ownerEmail, wsID, mv.doc, oldCandidates...)
 			}
 			for _, delFID := range deletedFolderIDs {
 				delFIDCopy := delFID
@@ -1679,53 +1770,85 @@ func (h *DocHandler) DeleteFolder(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// FindDocLocation 在全域所有工作區中檢索指定文檔；優先回傳活躍且已設為公開／具協作模式之匹配工作區，避免字典序前置私有檔遮蔽真正公開檔
+// FindDocLocation 在全域所有工作區中檢索指定文檔（透過全域位置快取索引免除每次請求全站 ReadDir/ReadJSON）；
+// 優先回傳活躍且已設為公開／具協作模式之匹配工作區，避免字典序前置私有檔遮蔽真正公開檔。
 func (h *DocHandler) FindDocLocation(docID string) (string, model.Document, error) {
 	if !isSafeDocID(docID) {
 		return "", model.Document{}, fmt.Errorf("invalid document id")
 	}
-	wsDir := filepath.Join(h.DataDir, "workspaces")
-	entries, err := os.ReadDir(wsDir)
-	if err != nil {
-		return "", model.Document{}, err
+
+	scoreDoc := func(doc model.Document) int {
+		if doc.DeletedAt != 0 {
+			return 0
+		}
+		if doc.IsPublic || doc.CollaborationMode == "link_edit" || doc.CollaborationMode == "link_view" {
+			return 3
+		}
+		if len(doc.Collaborators) > 0 {
+			return 2
+		}
+		return 1
 	}
 
-	var bestWsID string
-	var bestDoc model.Document
-	bestScore := -1
+	evalCandidates := func(candidates []string) (string, model.Document, int) {
+		var bestWsID string
+		var bestDoc model.Document
+		bestScore := -1
+		for _, wsID := range candidates {
+			if !isSafeDocID(wsID) {
+				continue
+			}
+			var doc model.Document
+			if err := storage.ReadJSON(h.getDocPath(wsID, docID), &doc); err != nil {
+				continue
+			}
+			sc := scoreDoc(doc)
+			if sc > bestScore {
+				bestScore = sc
+				bestWsID = wsID
+				bestDoc = doc
+				if bestScore == 3 {
+					break
+				}
+			}
+		}
+		return bestWsID, bestDoc, bestScore
+	}
 
-	for _, entry := range entries {
-		if !entry.IsDir() {
-			continue
+	// 1. 優先透過全域輕量位置索引取得候選工作區（熱路徑 O(1)）
+	candidates := lookupDocCandidateWorkspaces(h.DataDir, docID)
+	bestWsID, bestDoc, bestScore := evalCandidates(candidates)
+	if bestScore == 3 {
+		return bestWsID, bestDoc, nil
+	}
+
+	// 2. 若分數 < 3（或索引記錄的檔案已從磁碟移除），對有變動之工作區補掃一次確保不遺漏同名公開檔
+	if bestScore < 3 {
+		idx := getLocationIndex(h.DataDir)
+		wsList := listWorkspaceIDsCached(h.DataDir)
+		idx.mu.Lock()
+		for _, wsID := range wsList {
+			idx.syncWorkspaceDocsDirLocked(h.DataDir, wsID)
 		}
-		wsID := entry.Name()
-		if !isSafeDocID(wsID) {
-			continue
-		}
-		docPath := h.getDocPath(wsID, docID)
-		var doc model.Document
-		if err := storage.ReadJSON(docPath, &doc); err != nil {
-			continue
-		}
-		score := 0
-		if doc.DeletedAt == 0 {
-			score = 1
-			if len(doc.Collaborators) > 0 {
-				score = 2
+		var refreshed []string
+		if wsSet, ok := idx.byDocID[docID]; ok && len(wsSet) > 0 {
+			refreshed = make([]string, 0, len(wsSet))
+			for w := range wsSet {
+				refreshed = append(refreshed, w)
 			}
-			if doc.IsPublic || doc.CollaborationMode == "link_edit" || doc.CollaborationMode == "link_view" {
-				score = 3
-			}
 		}
-		if score > bestScore {
-			bestScore = score
-			bestWsID = wsID
-			bestDoc = doc
-			if bestScore == 3 {
-				break
+		idx.mu.Unlock()
+		if len(refreshed) > 0 {
+			sort.Strings(refreshed)
+			if len(refreshed) != len(candidates) || bestScore < 0 {
+				ws2, doc2, sc2 := evalCandidates(refreshed)
+				if sc2 > bestScore {
+					bestWsID, bestDoc, bestScore = ws2, doc2, sc2
+				}
 			}
 		}
 	}
+
 	if bestScore >= 0 {
 		return bestWsID, bestDoc, nil
 	}
@@ -1883,13 +2006,20 @@ func isSubDocCarrierBlock(blk model.Block) bool {
 // syncSubDocTitleToParent 在工作區鎖定期間將子頁/卡片/任務詳情頁的最新標題與摘錄回寫父文件對應區塊；
 // 若父文件本身已公開，同步重渲染靜態公開頁並回傳待鎖釋放後執行的 R2 上傳任務。
 func (h *DocHandler) syncSubDocTitleToParent(wsID string, childDoc model.Document, prevTitle, excerpt string) []func() {
+	var meta *model.WorkspaceMeta
+	if strings.TrimSpace(childDoc.ParentDocID) == "" {
+		if cached, err := readMetaCached(h.DataDir, wsID); err == nil && cached != nil {
+			meta = &cached.meta
+		}
+	}
+	return h.syncSubDocTitleToParentWithMetaLocked(wsID, meta, childDoc, prevTitle, excerpt)
+}
+
+func (h *DocHandler) syncSubDocTitleToParentWithMetaLocked(wsID string, meta *model.WorkspaceMeta, childDoc model.Document, prevTitle, excerpt string) []func() {
 	parentID := strings.TrimSpace(childDoc.ParentDocID)
-	if parentID == "" {
-		var meta model.WorkspaceMeta
-		if storage.ReadJSON(h.getMetaPath(wsID), &meta) == nil {
-			if summary, ok := meta.DocMeta[childDoc.ID]; ok {
-				parentID = strings.TrimSpace(summary.ParentDocID)
-			}
+	if parentID == "" && meta != nil && meta.DocMeta != nil {
+		if summary, ok := meta.DocMeta[childDoc.ID]; ok {
+			parentID = strings.TrimSpace(summary.ParentDocID)
 		}
 	}
 	if parentID == "" || parentID == childDoc.ID || !isSafeDocID(parentID) {
@@ -1957,19 +2087,14 @@ func (h *DocHandler) syncSubDocTitleToParent(wsID string, childDoc model.Documen
 		}
 	}
 	_ = storage.WriteJSONAtomic(parentPath, parentDoc)
-	syncDocToIndex(h.DataDir, wsID, parentDoc, ResolveWorkspaceOwnerEmail(h.DataDir, wsID))
-	if h.R2Publisher != nil {
-		if ownerEmail := ResolveWorkspaceOwnerEmail(h.DataDir, wsID); ownerEmail != "" {
-			r2Pub := h.R2Publisher
-			parentSnap := parentDoc
-			postJobs = append(postJobs, func() {
-				dispatchR2Job(h.R2Queue, "doc:"+wsID+":"+parentSnap.ID, func(ctx context.Context) error {
-					syncErr := r2Pub.SyncWorkspaceDoc(ctx, ownerEmail, wsID, parentSnap.FolderID, parentSnap.ID, parentSnap)
-					logR2SyncErr("SyncWorkspaceDoc", wsID, parentSnap.ID, syncErr)
-					return syncErr
-				})
-			})
-		}
+	wsOwner := ResolveWorkspaceOwnerEmail(h.DataDir, wsID)
+	syncDocToIndex(h.DataDir, wsID, parentDoc, wsOwner)
+	if h.R2Publisher != nil && wsOwner != "" {
+		r2Pub := h.R2Publisher
+		parentSnap := parentDoc
+		postJobs = append(postJobs, func() {
+			dispatchDocR2Sync(h.R2Queue, r2Pub, wsOwner, wsID, parentSnap)
+		})
 	}
 	return postJobs
 }
@@ -2477,16 +2602,17 @@ type SharedDocItem struct {
 }
 
 // ListSharedWithMeDocs 取得當前使用者被其他帳戶分享、可編輯或閱讀的所有文件
+// 透過全域工作區目錄快取與 MetaCache 直接於記憶體檢索受邀文件，徹底消除全站 O(W×N) 逐檔讀盤掃描。
 func (h *DocHandler) ListSharedWithMeDocs(w http.ResponseWriter, r *http.Request) {
 	userID := auth.GetUserID(r)
 	if userID == "" {
-		http.Error(w, `{"error":"Unauthorized"}`, http.StatusUnauthorized)
+		writeErr(w, http.StatusUnauthorized, "Unauthorized")
 		return
 	}
 
 	user, userEmail := ResolveUserByID(h.DataDir, userID)
 	if user == nil || userEmail == "" {
-		http.Error(w, `{"error":"User not found"}`, http.StatusNotFound)
+		writeErr(w, http.StatusNotFound, "User not found")
 		return
 	}
 	userEmail = strings.ToLower(strings.TrimSpace(userEmail))
@@ -2494,157 +2620,140 @@ func (h *DocHandler) ListSharedWithMeDocs(w http.ResponseWriter, r *http.Request
 	var sharedDocs []SharedDocItem
 	seenDocs := make(map[string]bool)
 
-	// 遍歷磁碟上所有的工作區目錄
-	wsBaseDir := filepath.Join(h.DataDir, "workspaces")
-	entries, err := os.ReadDir(wsBaseDir)
-	if err == nil {
-		for _, entry := range entries {
-			if !entry.IsDir() {
+	for _, wsID := range listWorkspaceIDsCached(h.DataDir) {
+		wsRole, _, cached := getWorkspaceUserRoleCached(h.DataDir, userID, wsID)
+		if cached == nil {
+			continue
+		}
+
+		wsName := cached.meta.Name
+		if wsName == "" {
+			wsName = "工作區"
+		}
+		isOtherUserWorkspace := cached.ownerLower != "" && cached.ownerLower != userEmail
+
+		// 快路徑過濾：若既非他人工作區成員，亦不在該工作區任何文件明確受邀清單內，直接跳過整個工作區（0 次磁碟 I/O）
+		if !(isOtherUserWorkspace && wsRole != "") && !cached.hasAnyExplicitlySharedDoc(h.DataDir, wsID, userEmail) {
+			continue
+		}
+
+		var legacyMap map[string]legacyCollabDocInfo
+		if len(cached.legacyDocIDs) > 0 {
+			legacyMap = cached.ensureLegacyCollabCache(h.DataDir, wsID)
+		}
+
+		for docID, summary := range cached.meta.DocMeta {
+			if seenDocs[docID] || !isSafeDocID(docID) {
 				continue
 			}
-			wsID := entry.Name()
-			if !isSafeDocID(wsID) {
-				continue
-			}
-
-			// 先於無鎖下解析工作區角色，避免 rLockWorkspace 內重入寫鎖造成死鎖
-			wsRole, _, _ := GetWorkspaceUserRole(h.DataDir, userID, wsID)
-
-			rUnlock := h.rLockWorkspace(wsID)
-			metaPath := filepath.Join(wsBaseDir, wsID, "meta.json")
-			var meta model.WorkspaceMeta
-			if err := storage.ReadJSON(metaPath, &meta); err != nil {
-				rUnlock()
-				continue
-			}
-
-			wsName := meta.Name
-			if wsName == "" {
-				wsName = "工作區"
-			}
-
-			isOtherUserWorkspace := meta.OwnerEmail != "" && !strings.EqualFold(meta.OwnerEmail, userEmail)
-
-			// 讀取該工作區下的所有文檔
-			docsDir := filepath.Join(wsBaseDir, wsID, "docs")
-			docEntries, dErr := os.ReadDir(docsDir)
-			if dErr != nil {
-				rUnlock()
+			// 排除已軟刪除文件與嵌入式子頁／卡片
+			if summary.DeletedAt > 0 || summary.IsSubDoc || strings.TrimSpace(summary.ParentDocID) != "" {
 				continue
 			}
 
-			for _, dEntry := range docEntries {
-				if !strings.HasSuffix(dEntry.Name(), ".json") {
-					continue
+			ownerEmail := summary.OwnerEmail
+			collabs := summary.Collaborators
+			if ownerEmail == "" && legacyMap != nil {
+				if info, ok := legacyMap[docID]; ok && info.ownerLower != "" {
+					ownerEmail = info.ownerLower
 				}
-				docID := strings.TrimSuffix(dEntry.Name(), ".json")
-				if seenDocs[docID] {
-					continue
+			}
+			if len(collabs) == 0 && legacyMap != nil {
+				if info, ok := legacyMap[docID]; ok && len(info.collabs) > 0 {
+					collabs = info.collabs
 				}
+			}
 
-				docPath := filepath.Join(docsDir, dEntry.Name())
-				var doc model.Document
-				if err := storage.ReadJSON(docPath, &doc); err != nil {
-					continue
+			// 排除自己擁有的文檔（自己是擁有者不是「被他人分享」）
+			if ownerEmail != "" && strings.EqualFold(ownerEmail, userEmail) {
+				continue
+			}
+
+			// 判斷當前使用者對此文檔的明確受邀共享權限 (editor / viewer)
+			myRole := ""
+			for _, c := range collabs {
+				if strings.EqualFold(c.Email, userEmail) {
+					myRole = c.Role
+					if myRole == "" {
+						myRole = "editor"
+					}
+					break
 				}
+			}
+			if myRole == "" && isOtherUserWorkspace && wsRole != "" {
+				if wsRole == "viewer" {
+					myRole = "viewer"
+				} else {
+					myRole = "editor"
+				}
+			}
+			if myRole == "" {
+				continue
+			}
 
-				// 排除已軟刪除文件與嵌入式子頁／卡片（不讓垃圾桶與子卡片混入與我共享清單）
+			seenDocs[docID] = true
+			if ownerEmail == "" {
+				ownerEmail = cached.meta.OwnerEmail
+			}
+			ownerName := ownerEmail
+			if atIdx := strings.Index(ownerName, "@"); atIdx > 0 {
+				ownerName = ownerName[:atIdx]
+			}
+
+			excerpt := strings.TrimSpace(summary.Excerpt)
+			title := summary.Title
+			// 僅針對已確認命中的少數共享文件讀取文檔本體，生成與既有契約一致的 100 runes 精準摘要（未命中工作區與文件 0 次讀磁碟）
+			var doc model.Document
+			if storage.ReadJSON(h.getDocPath(wsID, docID), &doc) == nil {
 				if doc.DeletedAt > 0 || doc.IsSubDoc || strings.TrimSpace(doc.ParentDocID) != "" {
 					continue
 				}
-				if summary, ok := meta.DocMeta[docID]; ok && (summary.DeletedAt > 0 || summary.IsSubDoc || strings.TrimSpace(summary.ParentDocID) != "") {
-					continue
-				}
-
-				// 排除自己擁有的文檔（自己是擁有者不是「被他人分享」）
-				if doc.OwnerEmail != "" && strings.EqualFold(doc.OwnerEmail, userEmail) {
-					continue
-				}
-
-				// 判斷當前使用者對此文檔的明確受邀共享權限 (editor / viewer)
-				// 嚴禁向無關登入用戶主動推送他人工作區的 link_view / link_edit 公開連結文件
-				myRole := ""
-
-				// 1. 檢查 doc.Collaborators 中是否有當前使用者的 Email
-				for _, c := range doc.Collaborators {
-					if strings.EqualFold(c.Email, userEmail) {
-						myRole = c.Role
-						if myRole == "" {
-							myRole = "editor"
-						}
-						break
+				var sb strings.Builder
+				for _, b := range doc.Blocks {
+					piece := b.Content
+					if b.Type == "link" {
+						piece = extractLinkBlockExcerpt(b)
 					}
-				}
-
-				// 2. 若不在單篇協作者清單，但使用者是該他人工作區的受邀成員 (wsRole != "")
-				if myRole == "" && isOtherUserWorkspace && wsRole != "" {
-					if wsRole == "viewer" {
-						myRole = "viewer"
-					} else {
-						myRole = "editor"
-					}
-				}
-
-				// 若有被分享的權限，納入清單
-				if myRole != "" {
-					seenDocs[docID] = true
-					ownerEmail := doc.OwnerEmail
-					if ownerEmail == "" {
-						ownerEmail = meta.OwnerEmail
-					}
-					ownerName := ownerEmail
-					if atIdx := strings.Index(ownerName, "@"); atIdx > 0 {
-						ownerName = ownerName[:atIdx]
-					}
-
-					// 內文摘要萃取
-					excerpt := ""
-					var sb strings.Builder
-					for _, b := range doc.Blocks {
-						piece := b.Content
-						if b.Type == "link" {
-							piece = extractLinkBlockExcerpt(b)
-						}
-						if piece != "" {
-							sb.WriteString(piece)
-							sb.WriteString(" ")
-							if sb.Len() > 120 {
-								break
-							}
+					if piece != "" {
+						sb.WriteString(piece)
+						sb.WriteString(" ")
+						if sb.Len() > 400 {
+							break
 						}
 					}
-					raw := strings.TrimSpace(sb.String())
-					runes := []rune(raw)
-					if len(runes) > 100 {
-						excerpt = string(runes[:100]) + "..."
-					} else {
-						excerpt = raw
-					}
-
-					title := doc.Title
-					if strings.TrimSpace(title) == "" || strings.TrimSpace(title) == "未命名筆記" {
-						title = "未命名頁面"
-					}
-
-					sharedDocs = append(sharedDocs, SharedDocItem{
-						ID:                doc.ID,
-						WorkspaceID:       wsID,
-						WorkspaceName:     wsName,
-						Title:             title,
-						OwnerEmail:        ownerEmail,
-						OwnerName:         ownerName,
-						MyRole:            myRole,
-						CollaborationMode: doc.CollaborationMode,
-						CreatedAt:         doc.CreatedAt,
-						UpdatedAt:         doc.UpdatedAt,
-						Excerpt:           excerpt,
-						Tags:              doc.Tags,
-						IsPublic:          doc.IsPublic,
-						PublicURL:         doc.PublicURL,
-					})
+				}
+				raw := strings.TrimSpace(sb.String())
+				runes := []rune(raw)
+				if len(runes) > 100 {
+					excerpt = string(runes[:100]) + "..."
+				} else {
+					excerpt = raw
+				}
+				if title == "" {
+					title = doc.Title
 				}
 			}
-			rUnlock()
+
+			if strings.TrimSpace(title) == "" || strings.TrimSpace(title) == "未命名筆記" {
+				title = "未命名頁面"
+			}
+
+			sharedDocs = append(sharedDocs, SharedDocItem{
+				ID:                docID,
+				WorkspaceID:       wsID,
+				WorkspaceName:     wsName,
+				Title:             title,
+				OwnerEmail:        ownerEmail,
+				OwnerName:         ownerName,
+				MyRole:            myRole,
+				CollaborationMode: summary.CollaborationMode,
+				CreatedAt:         summary.CreatedAt,
+				UpdatedAt:         summary.UpdatedAt,
+				Excerpt:           excerpt,
+				Tags:              append([]string(nil), summary.Tags...),
+				IsPublic:          summary.IsPublic,
+				PublicURL:         summary.PublicURL,
+			})
 		}
 	}
 
@@ -2660,11 +2769,7 @@ func (h *DocHandler) ListSharedWithMeDocs(w http.ResponseWriter, r *http.Request
 		sharedDocs = []SharedDocItem{}
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]interface{}{
-		"code": 0,
-		"data": sharedDocs,
-	})
+	writeOK(w, sharedDocs)
 }
 
 // isSafeDocID 嚴格白名單驗證識別字：僅允許 ASCII 英數字、'_'、'-' 及單點 '.'（長度 1..128，不以 '.' 開頭，禁止 ".."、':'、'/'、'\'、'%'、空白與控制字元）
@@ -2783,10 +2888,40 @@ func (h *DocHandler) collectDescendantSubDocIDs(wsID, rootDocID string, meta *mo
 }
 
 // isSubDocReferencedByOtherActiveDoc 檢查某 SubDoc 是否仍被工作區內其他不在 excludedIDs 且未軟刪除的活躍文檔引用
+// 優先走 SQLite sub_doc_refs O(1) 反查表（消除持寫鎖 O(K×N) 全盤掃描），僅在索引未就緒時回退磁碟掃描。
 func (h *DocHandler) isSubDocReferencedByOtherActiveDoc(wsID, subDocID string, excludedIDs map[string]bool, meta *model.WorkspaceMeta) (bool, string) {
 	if meta == nil || meta.DocMeta == nil {
 		return false, ""
 	}
+	if idx, err := storage.GetWorkspaceIndex(h.DataDir, wsID); err == nil {
+		excludeList := make([]string, 0, len(excludedIDs))
+		for id := range excludedIDs {
+			excludeList = append(excludeList, id)
+		}
+		if referenced, indexed, refErr := idx.IsSubDocReferencedByOther(subDocID, excludeList); refErr == nil && indexed {
+			if !referenced {
+				return false, ""
+			}
+			// 確認有其他活躍引用者時，優先從 SQLite doc_graph_meta 查出具體父文檔 ID（零磁碟讀檔）
+			if graphRows, gErr := idx.QueryDocGraphMeta(); gErr == nil {
+				for otherID, row := range graphRows {
+					if excludedIDs[otherID] || otherID == subDocID || row.DeletedAt > 0 {
+						continue
+					}
+					if s, ok := meta.DocMeta[otherID]; ok && s.DeletedAt > 0 {
+						continue
+					}
+					for _, refID := range row.SubDocIDs {
+						if refID == subDocID {
+							return true, otherID
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// 降級回退：索引未就緒或無法定位父 ID 時掃描磁碟
 	for otherID, summary := range meta.DocMeta {
 		if excludedIDs[otherID] || otherID == subDocID || summary.DeletedAt > 0 {
 			continue
@@ -3120,6 +3255,25 @@ func (h *DocHandler) restoreSubDocsLocalLocked(
 // reconcileSavedDocSubDocsLocked 在 SaveDoc 工作區鎖內比對儲存前後的 SubDoc 引用差異（零網路 I/O），
 // 並回傳待鎖釋放後執行的 R2 清理與同步閉包清單。
 func (h *DocHandler) reconcileSavedDocSubDocsLocked(wsID string, savedDoc model.Document, hadExisting bool, oldSubIDs []string) ([]string, []string, []func()) {
+	metaPath := h.getMetaPath(wsID)
+	var meta model.WorkspaceMeta
+	if err := storage.ReadJSON(metaPath, &meta); err != nil {
+		return []string{}, []string{}, nil
+	}
+	deleted, restored, jobs, metaChanged := h.reconcileSavedDocSubDocsCoreLocked(wsID, &meta, savedDoc, hadExisting, oldSubIDs)
+	if metaChanged {
+		meta.UpdatedAt = time.Now().UnixMilli()
+		_ = writeWorkspaceMetaAtomic(h.DataDir, wsID, meta)
+	}
+	return deleted, restored, jobs
+}
+
+func (h *DocHandler) reconcileSavedDocSubDocsWithMetaLocked(wsID string, meta *model.WorkspaceMeta, savedDoc model.Document, hadExisting bool, oldSubIDs []string) ([]string, []string, []func()) {
+	deleted, restored, jobs, _ := h.reconcileSavedDocSubDocsCoreLocked(wsID, meta, savedDoc, hadExisting, oldSubIDs)
+	return deleted, restored, jobs
+}
+
+func (h *DocHandler) reconcileSavedDocSubDocsCoreLocked(wsID string, meta *model.WorkspaceMeta, savedDoc model.Document, hadExisting bool, oldSubIDs []string) ([]string, []string, []func(), bool) {
 	deletedSubDocIDs := make([]string, 0)
 	restoredSubDocIDs := make([]string, 0)
 	var postR2Jobs []func()
@@ -3139,10 +3293,8 @@ func (h *DocHandler) reconcileSavedDocSubDocsLocked(wsID string, savedDoc model.
 		}
 	}
 
-	metaPath := h.getMetaPath(wsID)
-	var meta model.WorkspaceMeta
-	if err := storage.ReadJSON(metaPath, &meta); err != nil {
-		return deletedSubDocIDs, restoredSubDocIDs, nil
+	if meta == nil {
+		return deletedSubDocIDs, restoredSubDocIDs, nil, false
 	}
 	if meta.DocMeta == nil {
 		meta.DocMeta = make(map[string]model.DocSummary)
@@ -3162,7 +3314,7 @@ func (h *DocHandler) reconcileSavedDocSubDocsLocked(wsID string, savedDoc model.
 				candidateSet[rootSubID] = true
 				candidateOrder = append(candidateOrder, rootSubID)
 			}
-			for _, descID := range h.collectDescendantSubDocIDs(wsID, rootSubID, &meta, true) {
+			for _, descID := range h.collectDescendantSubDocIDs(wsID, rootSubID, meta, true) {
 				if !newSubSet[descID] && !candidateSet[descID] {
 					candidateSet[descID] = true
 					candidateOrder = append(candidateOrder, descID)
@@ -3174,7 +3326,7 @@ func (h *DocHandler) reconcileSavedDocSubDocsLocked(wsID string, savedDoc model.
 			excludedIDs[id] = true
 		}
 		nowMs := time.Now().UnixMilli()
-		cascaded, dirty := h.softDeleteSubDocsCoreLocked(wsID, candidateOrder, excludedIDs, savedDoc.ID, nowMs, &meta, graphRemoveIDs, &r2CleanupItems)
+		cascaded, dirty := h.softDeleteSubDocsCoreLocked(wsID, candidateOrder, excludedIDs, savedDoc.ID, nowMs, meta, graphRemoveIDs, &r2CleanupItems)
 		deletedSubDocIDs = append(deletedSubDocIDs, cascaded...)
 		if dirty {
 			metaChanged = true
@@ -3214,7 +3366,7 @@ func (h *DocHandler) reconcileSavedDocSubDocsLocked(wsID string, savedDoc model.
 					seenRestore[subID] = true
 					toRestore = append(toRestore, subID)
 				}
-				for _, descID := range h.collectDescendantSubDocIDs(wsID, subID, &meta, false) {
+				for _, descID := range h.collectDescendantSubDocIDs(wsID, subID, meta, false) {
 					if !seenRestore[descID] && isOwnedSoftDeletedSub(descID, "") {
 						seenRestore[descID] = true
 						toRestore = append(toRestore, descID)
@@ -3229,7 +3381,7 @@ func (h *DocHandler) reconcileSavedDocSubDocsLocked(wsID string, savedDoc model.
 					activeFolders[f.ID] = true
 				}
 			}
-			restored, docs := h.restoreSubDocsLocalLocked(wsID, toRestore, activeFolders, savedDoc.ID, &meta)
+			restored, docs := h.restoreSubDocsLocalLocked(wsID, toRestore, activeFolders, savedDoc.ID, meta)
 			if len(restored) > 0 {
 				restoredSubDocIDs = append(restoredSubDocIDs, restored...)
 				restoredDocs = append(restoredDocs, docs...)
@@ -3238,9 +3390,6 @@ func (h *DocHandler) reconcileSavedDocSubDocsLocked(wsID string, savedDoc model.
 		}
 	}
 
-	if metaChanged {
-		_ = storage.WriteJSONAtomic(metaPath, meta)
-	}
 	if len(graphRemoveIDs) > 0 {
 		graphPath := h.getGraphPath(wsID)
 		var graph model.GraphData
@@ -3254,7 +3403,8 @@ func (h *DocHandler) reconcileSavedDocSubDocsLocked(wsID string, savedDoc model.
 		if s, ok := meta.DocMeta[subDoc.ID]; ok {
 			subExcerpt = s.Excerpt
 		}
-		h.SyncMetaAndGraph(wsID, subDoc, subExcerpt)
+		h.applyMetaAndGraphLocked(wsID, meta, subDoc, subExcerpt)
+		metaChanged = true
 	}
 
 	if h.R2Publisher != nil {
@@ -3272,17 +3422,13 @@ func (h *DocHandler) reconcileSavedDocSubDocsLocked(wsID string, savedDoc model.
 			for _, subDoc := range restoredDocs {
 				subSnap := subDoc
 				postR2Jobs = append(postR2Jobs, func() {
-					dispatchR2Job(h.R2Queue, "doc:"+wsID+":"+subSnap.ID, func(ctx context.Context) error {
-						err := r2Pub.SyncWorkspaceDoc(ctx, ownerEmail, wsID, subSnap.FolderID, subSnap.ID, subSnap)
-						logR2SyncErr("SyncWorkspaceDoc", wsID, subSnap.ID, err)
-						return err
-					})
+					dispatchDocR2Sync(h.R2Queue, r2Pub, ownerEmail, wsID, subSnap)
 				})
 			}
 		}
 	}
 
-	return deletedSubDocIDs, restoredSubDocIDs, postR2Jobs
+	return deletedSubDocIDs, restoredSubDocIDs, postR2Jobs, metaChanged
 }
 
 func buildDocSummaryForMove(doc model.Document, existing *model.DocSummary, now int64) model.DocSummary {
@@ -3290,49 +3436,9 @@ func buildDocSummaryForMove(doc model.Document, existing *model.DocSummary, now 
 	if existing != nil {
 		excerpt = existing.Excerpt
 	}
-	return model.DocSummary{
-		ID:                doc.ID,
-		FolderID:          doc.FolderID,
-		Title:             doc.Title,
-		OwnerEmail:        doc.OwnerEmail,
-		Collaborators:     doc.Collaborators,
-		CollaborationMode: doc.CollaborationMode,
-		CreatedAt:         doc.CreatedAt,
-		UpdatedAt:         now,
-		IsPublic:          doc.IsPublic,
-		PublicSlug:        doc.PublicSlug,
-		PublicURL:         doc.PublicURL,
-		Excerpt:           excerpt,
-		Tags:              doc.Tags,
-		CoverImage:        doc.CoverImage,
-		CoverURL:          doc.CoverURL,
-		Icon:              doc.Icon,
-		PageStyle:         doc.PageStyle,
-		DocBg:             doc.DocBg,
-		DocCardBg:         doc.DocCardBg,
-		DocTextColor:      doc.DocTextColor,
-		DocFont:           doc.DocFont,
-		DividerStyle:      doc.DividerStyle,
-		ThemePreset:       doc.ThemePreset,
-		FullWidth:         doc.FullWidth,
-		Order:             doc.Order,
-		DeletedAt:         doc.DeletedAt,
-		IsTask:            doc.IsTask,
-		TaskChecked:       doc.TaskChecked,
-		TaskCanceled:      doc.TaskCanceled,
-		TaskCategory:      doc.TaskCategory,
-		TaskSchedule:      doc.TaskSchedule,
-		TaskDueDate:       doc.TaskDueDate,
-		TaskReminder:      doc.TaskReminder,
-		TaskFlag:          doc.TaskFlag,
-		ParentDocID:       doc.ParentDocID,
-		IsSubDoc:          doc.IsSubDoc,
-		Revision:          doc.Revision,
-		DailyDate:         doc.DailyDate,
-		TaskStatus:        doc.TaskStatus,
-		TaskScheduledISO:  doc.TaskScheduledISO,
-		TaskDueISO:        doc.TaskDueISO,
-	}
+	summary := docSummaryFromDocument(&doc, excerpt)
+	summary.UpdatedAt = now
+	return summary
 }
 
 // filterCrossWorkspaceOutgoingLinks 跨工作區搬移文件時過濾僅屬於來源工作區的幽靈連結，
@@ -3527,7 +3633,7 @@ func (h *DocHandler) MoveDoc(w http.ResponseWriter, r *http.Request) {
 			movedSubDocIDs = append(movedSubDocIDs, subID)
 		}
 		srcMeta.UpdatedAt = now
-		_ = storage.WriteJSONAtomic(h.getMetaPath(wsID), srcMeta)
+		_ = writeWorkspaceMetaAtomic(h.DataDir, wsID, srcMeta)
 		h.updateGraphNodesFolderLocked(wsID, graphFolderUpdates)
 		if h.R2Publisher != nil && srcOwnerEmail != "" {
 			r2Pub := h.R2Publisher
@@ -3731,6 +3837,13 @@ func (h *DocHandler) MoveDoc(w http.ResponseWriter, r *http.Request) {
 			movedSubDocIDs = append(movedSubDocIDs, subID)
 		}
 
+		// 先自來源工作區移除索引與位置快取，確保後續附件遷移可透過 SQLite 準確判斷來源孤兒附件
+		deleteDocsBatchFromIndex(h.DataDir, wsID, removedFromSrcIndex)
+		for _, movedID := range removedFromSrcIndex {
+			unregisterDocLocation(h.DataDir, wsID, movedID)
+			registerDocLocation(h.DataDir, req.TargetWorkspaceID, movedID)
+		}
+
 		// 3. 遷移所有引用附件至目標工作區（若來源工作區已無其他文件引用則清理來源孤兒附件）
 		attPostJobs := migrateWorkspaceAttachmentsLocked(
 			h.DataDir, wsID, req.TargetWorkspaceID,
@@ -3741,12 +3854,10 @@ func (h *DocHandler) MoveDoc(w http.ResponseWriter, r *http.Request) {
 
 		targetMeta.UpdatedAt = now
 		srcMeta.UpdatedAt = now
-		_ = storage.WriteJSONAtomic(h.getMetaPath(req.TargetWorkspaceID), targetMeta)
-		_ = storage.WriteJSONAtomic(h.getMetaPath(wsID), srcMeta)
+		_ = writeWorkspaceMetaAtomic(h.DataDir, req.TargetWorkspaceID, targetMeta)
+		_ = writeWorkspaceMetaAtomic(h.DataDir, wsID, srcMeta)
 
-		// 4. 清理來源工作區 Graph 與 index.sqlite，並同步更新目標工作區 Graph 與 index.sqlite
-		deleteDocsBatchFromIndex(h.DataDir, wsID, removedFromSrcIndex)
-
+		// 4. 清理來源工作區 Graph，並同步更新目標工作區 Graph 與 index.sqlite
 		srcGraphPath := h.getGraphPath(wsID)
 		var srcGraph model.GraphData
 		if storage.ReadJSON(srcGraphPath, &srcGraph) == nil {

@@ -999,12 +999,14 @@ func TestRegression_GraphNoDiskScan_PublicShareSync_AndCrossWsMoveNoGhostLinks(t
 func TestRegression_GeminiNativeSSE_EscapingCustomBaseURL_AndSSRF(t *testing.T) {
 	var capturedPath string
 	var capturedRawQuery string
+	var capturedAPIKeyHeader string
 	var mu sync.Mutex
 
 	mockGemini := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		capturedPath = r.URL.EscapedPath()
 		capturedRawQuery = r.URL.RawQuery
+		capturedAPIKeyHeader = r.Header.Get("x-goog-api-key")
 		mu.Unlock()
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(http.StatusOK)
@@ -1012,7 +1014,7 @@ func TestRegression_GeminiNativeSSE_EscapingCustomBaseURL_AndSSRF(t *testing.T) 
 	}))
 	defer mockGemini.Close()
 
-	// 1. AllowLocalhostForTest=true 時驗證尊重用戶自訂 baseUrl 並正確對 model 與 apiKey 進行轉義（AIza 開頭走原生 Gemini SSE）
+	// 1. AllowLocalhostForTest=true 時驗證尊重用戶自訂 baseUrl、PathEscape model，並透過 x-goog-api-key Header 安全傳遞 API Key（不殘留於 URL query）
 	aiH := &AIHandler{AllowLocalhostForTest: true}
 	reqPayload := AIChatRequest{
 		Provider: "gemini",
@@ -1035,12 +1037,16 @@ func TestRegression_GeminiNativeSSE_EscapingCustomBaseURL_AndSSRF(t *testing.T) 
 	mu.Lock()
 	gotPath := capturedPath
 	gotQuery := capturedRawQuery
+	gotKeyHeader := capturedAPIKeyHeader
 	mu.Unlock()
 	if !strings.HasPrefix(gotPath, "/custom/v1beta/models/") || !strings.Contains(gotPath, "%3F") {
 		t.Fatalf("自訂 baseUrl 未生效或 model 未 PathEscape: path=%s", gotPath)
 	}
-	if strings.Contains(gotQuery, "&injected=true") || !strings.Contains(gotQuery, "key=AIzaTestKey%26injected%3Dtrue") {
-		t.Fatalf("apiKey 未正確 QueryEscape，存在參數注入風險: query=%s", gotQuery)
+	if gotQuery != "alt=sse" || strings.Contains(gotQuery, "key=") || strings.Contains(gotQuery, "injected=true") {
+		t.Fatalf("Gemini URL query 應僅保留 alt=sse 且不得暴露 apiKey: query=%s", gotQuery)
+	}
+	if gotKeyHeader != "AIzaTestKey&injected=true" {
+		t.Fatalf("Gemini API Key 應透過 x-goog-api-key Header 傳遞，實際: %q", gotKeyHeader)
 	}
 
 	// 2. 正式環境（AllowLocalhostForTest=false）對本地回環自訂 baseUrl 仍必須嚴格阻擋 SSRF

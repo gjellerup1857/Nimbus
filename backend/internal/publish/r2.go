@@ -24,6 +24,20 @@ import (
 // ErrSlugOwnedByAnotherWorkspace 表示目標公開 Slug 已由其他工作區或文件佔用，禁止跨區覆寫或刪除
 var ErrSlugOwnedByAnotherWorkspace = errors.New("public slug is owned by another workspace or document")
 
+// ErrR2ObjectTooLarge 表示自 Cloudflare R2 讀取的物件體積超過單次安全上限，拒絕載入記憶體以防 OOM
+var ErrR2ObjectTooLarge = errors.New("R2 物件體積超出安全上限")
+
+const (
+	// maxR2RawObjectBytes 為單次自 R2 讀取原始物件至記憶體的位元組上限（64 MiB）
+	maxR2RawObjectBytes = 64 << 20
+)
+
+// DeployFile 表示批次發布至 Cloudflare R2 的單一靜態檔案項目
+type DeployFile struct {
+	Path    string // 例如 "index.html" 或 "nraft-architecture.html"
+	Content []byte
+}
+
 const r2OwnerMarkerPrefix = "<!-- nraft-owner:"
 const r2OwnerMarkerSuffix = " -->"
 
@@ -549,7 +563,7 @@ func (p *R2Publisher) SyncWorkspaceAIConversations(ctx context.Context, ownerEma
 	return p.PutJSONObject(ctx, key, storeObj)
 }
 
-// GetRawObject 從 Cloudflare R2 讀取原始二進位資料
+// GetRawObject 從 Cloudflare R2 讀取原始二進位資料（含 64 MiB 安全上限以防範記憶體耗盡）
 func (p *R2Publisher) GetRawObject(ctx context.Context, key string) ([]byte, error) {
 	if p == nil || p.S3Client == nil || p.Config == nil {
 		return nil, fmt.Errorf("R2 客戶端未初始化")
@@ -563,7 +577,15 @@ func (p *R2Publisher) GetRawObject(ctx context.Context, key string) ([]byte, err
 		return nil, err
 	}
 	defer resp.Body.Close()
-	return io.ReadAll(resp.Body)
+
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxR2RawObjectBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxR2RawObjectBytes {
+		return nil, fmt.Errorf("%w: key=%s limit=%d", ErrR2ObjectTooLarge, cleanKey, maxR2RawObjectBytes)
+	}
+	return data, nil
 }
 
 // GetJSONObject 從 Cloudflare R2 讀取 JSON 物件並反序列化

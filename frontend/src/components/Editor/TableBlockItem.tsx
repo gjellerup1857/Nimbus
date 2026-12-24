@@ -2,7 +2,7 @@ import { h, Fragment, VNode } from 'preact';
 import { useState, useRef, useEffect, useLayoutEffect, useCallback, useMemo } from 'preact/hooks';
 import { Block } from '../../types';
 import { SettingsIcon, DownloadIcon, PlusIcon, CloseIcon, ChevronRightIcon, MoreHorizontalIcon } from '../Common/LineIcons';
-import { evaluateCell, exportToCSV, downloadFile, indexToColLetter, shiftFormula } from '../../utils/tableFormula';
+import { DEFAULT_MAX_EVAL_STEPS, evaluateCell, exportToCSV, downloadFile, indexToColLetter, shiftFormula } from '../../utils/tableFormula';
 import { resolveTableGrid } from '../../utils/docExport';
 import { createKanbanFromTable } from '../../utils/kanbanHelper';
 import { renderInlineMarkdown, copyTextWithFallback } from '../../utils/inlineMarkdown';
@@ -632,12 +632,23 @@ export function TableBlockItem({ block, index, readOnly: rawReadOnly = false, on
     return () => window.removeEventListener('mouseup', handleGlobalFillMouseUp);
   }, [isAutoFilling, fillSourceCell, fillRange, rows, headers, commitChange]);
 
-  // 計算所有儲存格的即時顯示值（傳入當前座標防範自引用循環公式）
+  // 計算所有儲存格的即時顯示值（整張表格共享單一 tableMemo 公式求值快取，避免公式鏈重複遞迴）
   const computedGrid = useMemo(() => {
+    const tableMemo = new Map<string, string>();
     return rows.map((row, rowIdx) => {
       return headers.map((_, colIdx) => {
         const raw = row[colIdx] ?? '';
-        return evaluateCell(raw, rows, new Set([`${rowIdx},${colIdx}`]));
+        if (!raw.startsWith('=')) return raw;
+        const cellKey = `${rowIdx},${colIdx}`;
+        if (tableMemo.has(cellKey)) {
+          return tableMemo.get(cellKey)!;
+        }
+        const budget = { steps: 0, maxSteps: DEFAULT_MAX_EVAL_STEPS };
+        const result = evaluateCell(raw, rows, new Set([cellKey]), tableMemo, budget);
+        if (result !== '#CYCLE!' && budget.steps <= budget.maxSteps) {
+          tableMemo.set(cellKey, result);
+        }
+        return result;
       });
     });
   }, [headers, rows]);

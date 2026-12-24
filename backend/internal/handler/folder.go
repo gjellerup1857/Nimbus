@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"math"
 	"net/http"
 	"strings"
 	"time"
@@ -41,11 +42,16 @@ func (h *DocHandler) UpdateFolder(w http.ResponseWriter, r *http.Request) {
 
 	var targetParentID string
 	if req.ParentID != nil {
-		targetParentID = normalizeFolderID(*req.ParentID)
+		targetParentID = normalizeFolderParentID(*req.ParentID)
 		if targetParentID == folderID {
 			http.Error(w, `{"error":"Folder cannot be its own parent"}`, http.StatusBadRequest)
 			return
 		}
+	}
+
+	if req.Order != nil && (math.IsNaN(*req.Order) || math.IsInf(*req.Order, 0)) {
+		http.Error(w, `{"error":"Invalid folder order"}`, http.StatusBadRequest)
+		return
 	}
 
 	if req.Name != nil && strings.TrimSpace(*req.Name) == "" {
@@ -109,11 +115,19 @@ func (h *DocHandler) UpdateFolder(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 僅更新有明確傳入的資料夾屬性，避免局部更新意外清空既有欄位
+	oldParentID := normalizeFolderParentID(meta.Folders[foundIdx].ParentID)
+	orderOrParentChanged := false
 	if req.Name != nil {
 		meta.Folders[foundIdx].Name = strings.TrimSpace(*req.Name)
 	}
 	if req.ParentID != nil {
 		meta.Folders[foundIdx].ParentID = targetParentID
+		if targetParentID != oldParentID {
+			orderOrParentChanged = true
+			if req.Order == nil {
+				meta.Folders[foundIdx].Order = nextFolderOrderLocked(meta.Folders, targetParentID, folderID)
+			}
+		}
 	}
 	if req.Icon != nil {
 		meta.Folders[foundIdx].Icon = strings.TrimSpace(*req.Icon)
@@ -123,11 +137,15 @@ func (h *DocHandler) UpdateFolder(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Order != nil {
 		meta.Folders[foundIdx].Order = *req.Order
+		orderOrParentChanged = true
 	}
 
 	updatedFolder := meta.Folders[foundIdx]
+	if orderOrParentChanged {
+		sortFoldersStable(meta.Folders)
+	}
 	meta.UpdatedAt = time.Now().UnixMilli()
-	if err := storage.WriteJSONAtomic(metaPath, meta); err != nil {
+	if err := storage.WriteJSONAtomic(metaPath, &meta); err != nil {
 		unlock()
 		http.Error(w, `{"error":"Failed to save folder update"}`, http.StatusInternalServerError)
 		return

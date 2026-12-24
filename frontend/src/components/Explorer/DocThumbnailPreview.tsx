@@ -1,4 +1,4 @@
-import { h } from 'preact';
+import { Component, h } from 'preact';
 import { Block, DocSummary, Document } from '../../types';
 import {
   cleanCardTitle,
@@ -8,7 +8,7 @@ import {
   resolveCardBackground,
 } from '../../utils/cardDocHelper';
 import { getEditorRenderUnits } from '../../utils/cardRowLayout';
-import { renderInlineMarkdown, stripInlineMarkdown } from '../../utils/inlineMarkdown';
+import { renderInlineMarkdown, sanitizeCssColorValue, stripInlineMarkdown } from '../../utils/inlineMarkdown';
 import {
   deriveFallbackLinkMeta,
   formatLinkDisplayUrl,
@@ -16,7 +16,7 @@ import {
   isSafeLinkMediaUrl,
 } from '../../utils/linkCardHelper';
 import { resolveOrderedListMarkers } from '../../utils/orderedListNumbering';
-import { evaluateCell } from '../../utils/tableFormula';
+import { DEFAULT_MAX_EVAL_STEPS, evaluateCell } from '../../utils/tableFormula';
 import { resolveKanbanData } from '../../utils/kanbanHelper';
 
 interface DocThumbnailPreviewProps {
@@ -235,6 +235,7 @@ function renderMiniTable(block: Block, maxRows = 5) {
   const hasAnyHeader = headers.some((h) => h.length > 0);
   const visibleRows = rawRows.slice(0, maxRows);
   const formulaGrid = rawRows.length > 0 ? rawRows : [];
+  const tableMemo = new Map<string, string>();
 
   return (
     <div key={block.id} class="mini-doc-table-wrap">
@@ -254,9 +255,25 @@ function renderMiniTable(block: Block, maxRows = 5) {
               <tr key={`tr-${rIdx}`}>
                 {Array.from({ length: colCount }, (_, cIdx) => {
                   const rawCell = row[cIdx] ?? '';
-                  const resolved = rawCell.startsWith('=')
-                    ? evaluateCell(rawCell, formulaGrid)
-                    : rawCell;
+                  let resolved = rawCell;
+                  if (rawCell.startsWith('=')) {
+                    const cellKey = `${rIdx},${cIdx}`;
+                    if (tableMemo.has(cellKey)) {
+                      resolved = tableMemo.get(cellKey)!;
+                    } else {
+                      const budget = { steps: 0, maxSteps: DEFAULT_MAX_EVAL_STEPS };
+                      resolved = evaluateCell(
+                        rawCell,
+                        formulaGrid,
+                        new Set([cellKey]),
+                        tableMemo,
+                        budget
+                      );
+                      if (resolved !== '#CYCLE!' && budget.steps <= budget.maxSteps) {
+                        tableMemo.set(cellKey, resolved);
+                      }
+                    }
+                  }
                   const cleanText = stripInlineMarkdown(resolved);
                   return <td key={`td-${rIdx}-${cIdx}`}>{cleanText || '\u00A0'}</td>;
                 })}
@@ -619,7 +636,7 @@ function renderMiniSingleBlock(block: Block, orderedLabel: string | number, maxT
  * 主頁文件卡片高傳真微縮內容預覽元件
  * 嚴格依照真實 blocks 排版：並排子卡片/子頁面、表格、無 # 標題、行內 Markdown、清單、代碼與圖片
  */
-export function DocThumbnailPreview({
+function DocThumbnailPreviewInner({
   doc,
   fullDoc,
   docPreviews,
@@ -627,7 +644,7 @@ export function DocThumbnailPreview({
 }: DocThumbnailPreviewProps) {
   const coverUrl = fullDoc?.coverImage || fullDoc?.coverUrl || doc.coverImage || doc.coverUrl;
   const hasSafeCover = isSafeMediaUrl(coverUrl);
-  const textColor = fullDoc?.docTextColor || doc.docTextColor;
+  const textColor = sanitizeCssColorValue(fullDoc?.docTextColor || doc.docTextColor);
 
   const rawBlocks = fullDoc?.blocks || [];
   const compactBlocks = filterCompactPreviewBlocks(rawBlocks);
@@ -640,7 +657,11 @@ export function DocThumbnailPreview({
   return (
     <div
       class="mini-doc-sheet"
-      style={textColor ? { color: textColor } : undefined}
+      style={
+        textColor
+          ? ({ color: textColor, '--nraft-doc-text-color': textColor } as any)
+          : undefined
+      }
     >
       {hasSafeCover && (
         <div class="mini-doc-cover">
@@ -685,4 +706,20 @@ export function DocThumbnailPreview({
       )}
     </div>
   );
+}
+
+export class DocThumbnailPreview extends Component<DocThumbnailPreviewProps> {
+  shouldComponentUpdate(nextProps: Readonly<DocThumbnailPreviewProps>): boolean {
+    const prev = this.props;
+    return (
+      prev.doc !== nextProps.doc ||
+      prev.fullDoc !== nextProps.fullDoc ||
+      prev.docPreviews !== nextProps.docPreviews ||
+      prev.docMeta !== nextProps.docMeta
+    );
+  }
+
+  render() {
+    return DocThumbnailPreviewInner(this.props);
+  }
 }

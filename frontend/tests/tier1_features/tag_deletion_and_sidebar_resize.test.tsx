@@ -17,6 +17,7 @@ import {
 } from '../../src/utils/sidebarSectionResize';
 import { App } from '../../src/app';
 import { Sidebar } from '../../src/components/Layout/Sidebar';
+import { WorkspaceSettings } from '../../src/components/Settings/WorkspaceSettings';
 import { ApiService } from '../../src/services/api';
 import { LocalDocStore } from '../../src/services/idb';
 import { token, currentUser, currentWorkspaceId } from '../../src/state/auth';
@@ -27,6 +28,8 @@ import {
   sharedDocsCache,
   knownSubDocIds,
   resetWorkspaceDocCaches,
+  WORKSPACE_SYNC_CHANNEL_NAME,
+  WORKSPACE_TAB_INSTANCE_ID,
 } from '../../src/state/docs';
 import {
   activeView,
@@ -40,6 +43,7 @@ import {
   isSharedDocView,
   breakpoint,
   viewportWidth,
+  mobileExplorerView,
   STARRED_STORAGE_KEY,
   syncStarredDocsFromStorage,
   toastMessage,
@@ -259,6 +263,7 @@ describe('標籤刪除全鏈路同步與側欄四分區垂直拉伸整合測試'
 
     viewportWidth.value = 1280;
     breakpoint.value = 'desktop';
+    mobileExplorerView.value = 'home';
     sidebarCollapsed.value = false;
     editorLeftSidebarMode.value = 'document';
     isSharedDocView.value = false;
@@ -318,6 +323,11 @@ describe('標籤刪除全鏈路同步與側欄四分區垂直拉伸整合測試'
     activeFolderId.value = 'all';
     activeView.value = 'explorer';
     customWorkspaceTags.value = [];
+    showWorkspaceSettingsModal.value = false;
+    settingsTargetMenu.value = null;
+    viewportWidth.value = 1280;
+    breakpoint.value = 'desktop';
+    mobileExplorerView.value = 'home';
     sidebarCollapsed.value = false;
     sidebarSectionHeights.value = {};
     activeResizingSidebarSection.value = null;
@@ -898,6 +908,842 @@ describe('標籤刪除全鏈路同步與側欄四分區垂直拉伸整合測試'
       expect(
         JSON.parse(localStorage.getItem(SIDEBAR_SECTION_HEIGHTS_STORAGE_KEY) || '{}')
       ).toEqual({ plugins: 154 });
+    });
+  });
+
+  describe('工作區設定標籤管理、批次刪除與跨分頁同步', () => {
+    class MockBroadcastChannel {
+      private static channels = new Map<string, Set<MockBroadcastChannel>>();
+      static postedMessages: Array<{ channel: string; data: any }> = [];
+      public onmessage: ((event: MessageEvent) => void) | null = null;
+      constructor(public name: string) {
+        if (!MockBroadcastChannel.channels.has(name)) {
+          MockBroadcastChannel.channels.set(name, new Set());
+        }
+        MockBroadcastChannel.channels.get(name)!.add(this);
+      }
+      postMessage(data: any) {
+        MockBroadcastChannel.postedMessages.push({ channel: this.name, data });
+        const peers = MockBroadcastChannel.channels.get(this.name);
+        if (!peers) return;
+        for (const peer of Array.from(peers)) {
+          if (peer !== this && typeof peer.onmessage === 'function') {
+            peer.onmessage({ data } as MessageEvent);
+          }
+        }
+      }
+      close() {
+        MockBroadcastChannel.channels.get(this.name)?.delete(this);
+      }
+      static reset() {
+        MockBroadcastChannel.channels.clear();
+        MockBroadcastChannel.postedMessages = [];
+      }
+    }
+
+    const withMockBroadcastChannel = async (fn: () => Promise<void>) => {
+      const origGlobal = (globalThis as any).BroadcastChannel;
+      const origWindow = typeof window !== 'undefined' ? (window as any).BroadcastChannel : undefined;
+      MockBroadcastChannel.reset();
+      (globalThis as any).BroadcastChannel = MockBroadcastChannel;
+      if (typeof window !== 'undefined') {
+        (window as any).BroadcastChannel = MockBroadcastChannel;
+      }
+      try {
+        await fn();
+      } finally {
+        MockBroadcastChannel.reset();
+        (globalThis as any).BroadcastChannel = origGlobal;
+        if (typeof window !== 'undefined') {
+          (window as any).BroadcastChannel = origWindow;
+        }
+      }
+    };
+
+    const clickSettingsNavTab = async (root: HTMLElement, label: string) => {
+      const navBtns = Array.from(root.querySelectorAll('.nraft-settings-nav-item')) as HTMLButtonElement[];
+      const target = navBtns.find((btn) => btn.textContent?.trim() === label);
+      expect(target).toBeTruthy();
+      await act(async () => {
+        target!.click();
+      });
+    };
+
+    const buildThreeAiDocs = (): Document[] => [
+      createMockDocument({
+        id: 'doc-ai-1',
+        workspaceId: WORKSPACE_ID,
+        folderId: '',
+        title: 'AI 筆記一',
+        tags: ['AI'],
+        blocks: [
+          createMockBlock({
+            id: 'blk-ai-1',
+            type: 'paragraph',
+            content: '探索 #AI 工作流',
+          }),
+        ],
+        createdAt: 1700001001000,
+        updatedAt: 1700001002000,
+      }),
+      createMockDocument({
+        id: 'doc-ai-2',
+        workspaceId: WORKSPACE_ID,
+        folderId: '',
+        title: 'AI 筆記二',
+        tags: ['AI'],
+        blocks: [
+          createMockBlock({
+            id: 'blk-ai-2',
+            type: 'paragraph',
+            content: '整理 #AI 提示詞',
+          }),
+        ],
+        createdAt: 1700001003000,
+        updatedAt: 1700001004000,
+      }),
+      createMockDocument({
+        id: 'doc-ai-3',
+        workspaceId: WORKSPACE_ID,
+        folderId: '',
+        title: 'AI 筆記三',
+        tags: ['AI'],
+        blocks: [
+          createMockBlock({
+            id: 'blk-ai-3',
+            type: 'paragraph',
+            content: '檢視 #AI 測試',
+          }),
+        ],
+        createdAt: 1700001005000,
+        updatedAt: 1700001006000,
+      }),
+    ];
+
+    it('TC-TAG-WS-01: 工作區設定「標籤」分頁動態聚合文章內文 #AI 篇數、排除垃圾桶標籤、嚴守不反向寫入並防重複/空井號/IME 誤觸', async () => {
+      const aiDocs = buildThreeAiDocs();
+      const { docMetaMap } = setupWorkspaceMocks(aiDocs);
+      docMetaMap['doc-trashed-1'] = {
+        id: 'doc-trashed-1',
+        workspaceId: WORKSPACE_ID,
+        folderId: '',
+        title: '已刪除筆記',
+        tags: ['已刪'],
+        createdAt: 1700001007000,
+        updatedAt: 1700001008000,
+        deletedAt: 1700001009000,
+      };
+      workspaceMeta.value = {
+        workspaceId: WORKSPACE_ID,
+        name: '標籤與縮放測試空間',
+        ownerEmail: 'tester@nraft.do',
+        folders: [],
+        docMeta: docMetaMap,
+        settings: {},
+      } as any;
+      customWorkspaceTags.value = [];
+
+      await act(async () => {
+        render(
+          <WorkspaceSettings onClose={vi.fn()} onSaveAiSettings={vi.fn()} />,
+          container
+        );
+      });
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      // 點擊左側選單「標籤」進入標籤分頁
+      await clickSettingsNavTab(container, '標籤');
+
+      expect(container.querySelector('[data-testid="settings-tags-view"]')).toBeTruthy();
+      expect(container.querySelector('[data-testid="settings-tags-empty"]')).toBeNull();
+
+      // 驗證顯示 #AI 且計數為 3 篇文件，並排除已軟刪除的 #已刪
+      const aiRow = container.querySelector('[data-testid="settings-tag-row"][data-tag="AI"]') as HTMLElement;
+      expect(aiRow).toBeTruthy();
+      expect(aiRow.getAttribute('data-tag-count')).toBe('3');
+      expect(aiRow.getAttribute('data-tag-source')).toBe('doc');
+      expect(aiRow.querySelector('[data-testid="settings-tag-count"]')?.textContent?.trim()).toBe('3 篇文件');
+      expect(container.querySelector('[data-testid="settings-tag-row"][data-tag="已刪"]')).toBeNull();
+
+      // 核心不變量：絕不將內文標籤反向寫入 customWorkspaceTags
+      expect(customWorkspaceTags.value).toEqual([]);
+
+      const input = container.querySelector('[data-testid="settings-tag-input"]') as HTMLInputElement;
+      const addBtn = container.querySelector('[data-testid="settings-tag-add-btn"]') as HTMLButtonElement;
+      expect(input).toBeTruthy();
+      expect(addBtn).toBeTruthy();
+
+      // 1. 輸入 #AI 重複送出 -> 提示已存在且不污染 customWorkspaceTags
+      await act(async () => {
+        input.value = '#AI';
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      await act(async () => {
+        addBtn.click();
+      });
+      expect(toastMessage.value?.text).toBe('標籤「#AI」已存在');
+      expect(customWorkspaceTags.value).toEqual([]);
+
+      // 2. 大小寫不同（ai）按 Enter 送出 -> 同樣判定已存在且不寫入
+      toastMessage.value = null;
+      await act(async () => {
+        input.value = 'ai';
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      await act(async () => {
+        input.dispatchEvent(
+          new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
+        );
+      });
+      expect(toastMessage.value?.text).toBe('標籤「#AI」已存在');
+      expect(customWorkspaceTags.value).toEqual([]);
+
+      // 3. 輸入純 ### 不新增
+      toastMessage.value = null;
+      await act(async () => {
+        input.value = '###';
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      await act(async () => {
+        addBtn.click();
+      });
+      expect(customWorkspaceTags.value).toEqual([]);
+      expect(container.querySelectorAll('[data-testid="settings-tag-row"]').length).toBe(1);
+
+      // 4. IME 組字中（isComposing: true）按 Enter 不送出
+      await act(async () => {
+        input.value = '組字中';
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      const imeEnterEvt = new KeyboardEvent('keydown', {
+        key: 'Enter',
+        bubbles: true,
+        cancelable: true,
+      });
+      Object.defineProperty(imeEnterEvt, 'isComposing', { value: true, configurable: true });
+      await act(async () => {
+        input.dispatchEvent(imeEnterEvt);
+      });
+      expect(customWorkspaceTags.value).toEqual([]);
+      expect(container.querySelector('[data-testid="settings-tag-row"][data-tag="組字中"]')).toBeNull();
+
+      // 5. 輸入「待辦」正式新增 -> 顯示 #待辦 與「自訂」
+      await act(async () => {
+        input.value = '待辦';
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      await act(async () => {
+        addBtn.click();
+      });
+      expect(customWorkspaceTags.value).toEqual(['待辦']);
+      const todoRow = container.querySelector('[data-testid="settings-tag-row"][data-tag="待辦"]') as HTMLElement;
+      expect(todoRow).toBeTruthy();
+      expect(todoRow.getAttribute('data-tag-count')).toBe('0');
+      expect(todoRow.getAttribute('data-tag-source')).toBe('custom');
+      expect(todoRow.querySelector('[data-testid="settings-tag-count"]')?.textContent?.trim()).toBe('自訂');
+    });
+
+    it('TC-TAG-WS-02: 工作區設定點擊標籤跳轉篩選（桌面關閉彈窗切換視圖，手機同步切離 home 至 folder）', async () => {
+      const aiDocs = buildThreeAiDocs();
+      const { docMetaMap } = setupWorkspaceMocks(aiDocs);
+      workspaceMeta.value = {
+        workspaceId: WORKSPACE_ID,
+        name: '標籤與縮放測試空間',
+        ownerEmail: 'tester@nraft.do',
+        folders: [],
+        docMeta: docMetaMap,
+        settings: {},
+      } as any;
+      customWorkspaceTags.value = [];
+
+      // 桌面模式測試
+      viewportWidth.value = 1280;
+      breakpoint.value = 'desktop';
+      activeView.value = 'editor';
+      activeTag.value = null;
+      activeFolderId.value = 'all';
+      const onCloseDesktop = vi.fn();
+      settingsTargetMenu.value = 'tags';
+
+      await act(async () => {
+        render(
+          <WorkspaceSettings onClose={onCloseDesktop} onSaveAiSettings={vi.fn()} />,
+          container
+        );
+      });
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      const desktopTrigger = container.querySelector(
+        '[data-testid="settings-tag-trigger"][data-tag="AI"]'
+      ) as HTMLButtonElement;
+      expect(desktopTrigger).toBeTruthy();
+
+      await act(async () => {
+        desktopTrigger.click();
+      });
+
+      expect(onCloseDesktop).toHaveBeenCalledTimes(1);
+      expect(activeTag.value).toBe('AI');
+      expect(activeFolderId.value).toBe('tag:AI');
+      expect(activeView.value).toBe('explorer');
+      expect(localStorage.getItem('nraft_active_folder_id')).toBe('tag:AI');
+
+      // 手機模式測試（isMobile 為 computed(() => breakpoint.value === 'mobile')）
+      render(null, container);
+      viewportWidth.value = 390;
+      breakpoint.value = 'mobile';
+      mobileExplorerView.value = 'home';
+      activeView.value = 'editor';
+      activeTag.value = null;
+      activeFolderId.value = 'all';
+      const onCloseMobile = vi.fn();
+      settingsTargetMenu.value = 'tags';
+
+      await act(async () => {
+        render(
+          <WorkspaceSettings onClose={onCloseMobile} onSaveAiSettings={vi.fn()} />,
+          container
+        );
+      });
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      const mobileTrigger = container.querySelector(
+        '[data-testid="settings-tag-trigger"][data-tag="AI"]'
+      ) as HTMLButtonElement;
+      expect(mobileTrigger).toBeTruthy();
+
+      await act(async () => {
+        mobileTrigger.click();
+      });
+
+      expect(onCloseMobile).toHaveBeenCalledTimes(1);
+      expect(activeTag.value).toBe('AI');
+      expect(activeFolderId.value).toBe('tag:AI');
+      expect(activeView.value).toBe('explorer');
+      expect(mobileExplorerView.value).toBe('folder');
+    });
+
+    it('TC-TAG-WS-03: 工作區設定刪除文章標籤全鏈路端對端同步、編輯器取消待發防抖防倒蓋、API 失敗保底絕不假刪除', async () => {
+      await withMockBroadcastChannel(async () => {
+        vi.useFakeTimers();
+
+        const aiDocs = buildThreeAiDocs();
+        const { saveDocSpy, docMetaMap, docsById } = setupWorkspaceMocks(aiDocs);
+        const putBatchSpy = vi.spyOn(LocalDocStore, 'putBatch');
+
+        const cleanedDocs: Document[] = aiDocs.map((d) => ({
+          ...JSON.parse(JSON.stringify(d)),
+          tags: [],
+          updatedAt: d.updatedAt + 500,
+          blocks: d.blocks.map((b) => ({
+            ...b,
+            content: b.content.replace(/#AI\s*/g, '').trim(),
+          })),
+        }));
+
+        const deleteWorkspaceTagSpy = vi
+          .spyOn(ApiService, 'deleteWorkspaceTag')
+          .mockImplementation(async (_wsId, tag) => {
+            if (tag === 'AI') {
+              for (const doc of cleanedDocs) {
+                docsById.set(doc.id, JSON.parse(JSON.stringify(doc)));
+                docMetaMap[doc.id] = {
+                  ...docMetaMap[doc.id],
+                  tags: [],
+                  updatedAt: doc.updatedAt,
+                };
+              }
+              return {
+                tag: 'AI',
+                updatedDocIds: cleanedDocs.map((d) => d.id),
+                updatedDocs: JSON.parse(JSON.stringify(cleanedDocs)),
+                removedCount: 3,
+              };
+            }
+            throw new Error('伺服器暫時不可用');
+          });
+
+        // 啟動完整 App 並先篩選 #AI，再點開 doc-ai-1 進入 BlockEditor
+        await act(async () => {
+          render(<App />, container);
+        });
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(50);
+        });
+
+        const sidebarAiRow = findSidebarTagRow(container, 'AI');
+        expect(sidebarAiRow).toBeTruthy();
+        await act(async () => {
+          sidebarAiRow!.click();
+        });
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(20);
+        });
+        expect(activeTag.value).toBe('AI');
+        expect(activeFolderId.value).toBe('tag:AI');
+
+        // 點擊第一張卡片進入編輯器
+        const firstCard = findCardByTitle(container, 'AI 筆記一');
+        expect(firstCard).toBeTruthy();
+        await act(async () => {
+          firstCard!.click();
+        });
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(50);
+        });
+        expect(activeView.value).toBe('editor');
+        expect(currentDoc.value?.id).toBe('doc-ai-1');
+
+        // 模擬使用者在編輯器內剛輸入文字，啟動 500ms 待發防抖存檔（但尚未到期）
+        const editable = container.querySelector('.nraft-block-item__paragraph') as HTMLDivElement;
+        expect(editable).toBeTruthy();
+        await act(async () => {
+          editable.focus();
+          editable.textContent = '探索 #AI 工作流 未送出草稿';
+          editable.dispatchEvent(new Event('input', { bubbles: true }));
+        });
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(100);
+        });
+        expect(saveDocSpy).toHaveBeenCalledTimes(0);
+
+        // 在防抖到期前開啟工作區設定並切換至「標籤」分頁
+        await act(async () => {
+          settingsTargetMenu.value = 'tags';
+          showWorkspaceSettingsModal.value = true;
+        });
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(30);
+        });
+
+        // 1. 點擊刪除鈕 -> 顯示行內二次確認列
+        const deleteBtn = container.querySelector(
+          '[data-testid="settings-tag-delete-btn"][data-tag="AI"]'
+        ) as HTMLButtonElement;
+        expect(deleteBtn).toBeTruthy();
+        await act(async () => {
+          deleteBtn.click();
+        });
+
+        const confirmRow = container.querySelector(
+          '[data-testid="settings-tag-delete-confirm"][data-tag="AI"]'
+        ) as HTMLElement;
+        expect(confirmRow).toBeTruthy();
+        expect(confirmRow.textContent).toContain('將從 3 篇文件中移除 #AI');
+
+        // 2. 點擊取消 -> 收合確認列且不呼叫後端 API
+        const cancelBtn = confirmRow.querySelector(
+          '[data-testid="settings-tag-cancel-delete-btn"]'
+        ) as HTMLButtonElement;
+        expect(cancelBtn).toBeTruthy();
+        await act(async () => {
+          cancelBtn.click();
+        });
+        expect(container.querySelector('[data-testid="settings-tag-delete-confirm"]')).toBeNull();
+        expect(deleteWorkspaceTagSpy).toHaveBeenCalledTimes(0);
+
+        // 3. 再次點擊刪除並點擊「確認刪除」
+        const deleteBtnAgain = container.querySelector(
+          '[data-testid="settings-tag-delete-btn"][data-tag="AI"]'
+        ) as HTMLButtonElement;
+        await act(async () => {
+          deleteBtnAgain.click();
+        });
+        const confirmBtn = container.querySelector(
+          '[data-testid="settings-tag-confirm-delete-btn"]'
+        ) as HTMLButtonElement;
+        expect(confirmBtn).toBeTruthy();
+        await act(async () => {
+          confirmBtn.click();
+        });
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(30);
+        });
+
+        expect(deleteWorkspaceTagSpy).toHaveBeenCalledTimes(1);
+        expect(deleteWorkspaceTagSpy).toHaveBeenCalledWith(WORKSPACE_ID, 'AI');
+
+        // 驗證 workspaceMeta、sharedDocsCache、LocalDocStore、currentDoc、編輯器與篩選全部同步
+        for (const docId of ['doc-ai-1', 'doc-ai-2', 'doc-ai-3']) {
+          expect(workspaceMeta.value?.docMeta[docId]?.tags).toEqual([]);
+          expect(sharedDocsCache.value[docId]?.tags).toEqual([]);
+        }
+        expect(putBatchSpy).toHaveBeenCalled();
+        const batchCallDocs = putBatchSpy.mock.calls.flatMap((c) => c[0] as Document[]);
+        expect(batchCallDocs.some((d) => d.id === 'doc-ai-1' && (d.tags || []).length === 0)).toBe(true);
+
+        expect(currentDoc.value?.id).toBe('doc-ai-1');
+        expect(currentDoc.value?.tags).toEqual([]);
+        expect(currentDoc.value?.blocks[0]?.content).not.toContain('#AI');
+        const updatedEditable = container.querySelector('.nraft-block-item__paragraph') as HTMLDivElement;
+        expect(updatedEditable?.textContent).not.toContain('#AI');
+
+        expect(activeTag.value).toBeNull();
+        expect(activeFolderId.value).toBe('all');
+        expect(localStorage.getItem('nraft_active_folder_id')).toBe('all');
+        expect(container.querySelector('[data-testid="settings-tag-row"][data-tag="AI"]')).toBeNull();
+        expect(container.querySelector('[data-testid="settings-tags-empty"]')).toBeTruthy();
+
+        // 驗證已透過 BroadcastChannel 廣播 WORKSPACE_TAG_DELETED
+        const tagBroadcast = MockBroadcastChannel.postedMessages.find(
+          (m) => m.channel === WORKSPACE_SYNC_CHANNEL_NAME && m.data?.type === 'WORKSPACE_TAG_DELETED'
+        );
+        expect(tagBroadcast).toBeTruthy();
+        expect(tagBroadcast?.data).toMatchObject({
+          type: 'WORKSPACE_TAG_DELETED',
+          wsId: WORKSPACE_ID,
+          tag: 'AI',
+          updatedDocIds: ['doc-ai-1', 'doc-ai-2', 'doc-ai-3'],
+        });
+
+        // 推進計時器 > 600ms：確認原本待發的編輯器防抖存檔已被外部更新取消，絕不把舊 #AI 倒寫回後端
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(700);
+        });
+        expect(saveDocSpy).toHaveBeenCalledTimes(0);
+
+        // 4. API 失敗保底驗證：deleteWorkspaceTag reject 時顯示錯誤 toast，且不假刪除任何資料
+        customWorkspaceTags.value = ['保留'];
+        workspaceMeta.value = {
+          ...workspaceMeta.value!,
+          docMeta: {
+            ...workspaceMeta.value!.docMeta,
+            'doc-ai-2': {
+              ...workspaceMeta.value!.docMeta['doc-ai-2'],
+              tags: ['保留'],
+            },
+          },
+        };
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(20);
+        });
+
+        const keepDeleteBtn = container.querySelector(
+          '[data-testid="settings-tag-delete-btn"][data-tag="保留"]'
+        ) as HTMLButtonElement;
+        expect(keepDeleteBtn).toBeTruthy();
+        await act(async () => {
+          keepDeleteBtn.click();
+        });
+        const keepConfirmBtn = container.querySelector(
+          '[data-testid="settings-tag-confirm-delete-btn"]'
+        ) as HTMLButtonElement;
+        expect(keepConfirmBtn).toBeTruthy();
+        await act(async () => {
+          keepConfirmBtn.click();
+        });
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(30);
+        });
+
+        expect(deleteWorkspaceTagSpy).toHaveBeenCalledWith(WORKSPACE_ID, '保留');
+        expect(toastMessage.value?.text).toContain('刪除標籤「#保留」失敗');
+        expect(toastMessage.value?.text).toContain('伺服器暫時不可用');
+        expect(workspaceMeta.value?.docMeta['doc-ai-2']?.tags).toEqual(['保留']);
+        expect(customWorkspaceTags.value).toEqual(['保留']);
+        expect(
+          container.querySelector('[data-testid="settings-tag-row"][data-tag="保留"]')
+        ).toBeTruthy();
+      });
+    });
+
+    it('TC-TAG-WS-04: 純自訂標籤直刪不打 API、跨工作區瞬態隔離、Viewer 權限禁用與 Sidebar Popover 防污染', async () => {
+      const aiDocs = buildThreeAiDocs();
+      const { docMetaMap } = setupWorkspaceMocks(aiDocs);
+      const deleteWorkspaceTagSpy = vi.spyOn(ApiService, 'deleteWorkspaceTag').mockResolvedValue({
+        tag: 'AI',
+        updatedDocIds: [],
+        updatedDocs: [],
+        removedCount: 0,
+      });
+
+      // (a) 純自訂標籤（count === 0）直刪不呼叫後端 API
+      workspaceMeta.value = {
+        workspaceId: WORKSPACE_ID,
+        name: '標籤與縮放測試空間',
+        ownerEmail: 'tester@nraft.do',
+        folders: [],
+        docMeta: docMetaMap,
+        settings: {},
+      } as any;
+      customWorkspaceTags.value = ['待辦'];
+      settingsTargetMenu.value = 'tags';
+
+      await act(async () => {
+        render(<WorkspaceSettings onClose={vi.fn()} onSaveAiSettings={vi.fn()} />, container);
+      });
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      const todoRow = container.querySelector('[data-testid="settings-tag-row"][data-tag="待辦"]') as HTMLElement;
+      expect(todoRow).toBeTruthy();
+      expect(todoRow.getAttribute('data-tag-count')).toBe('0');
+      expect(todoRow.getAttribute('data-tag-source')).toBe('custom');
+
+      const todoDeleteBtn = container.querySelector(
+        '[data-testid="settings-tag-delete-btn"][data-tag="待辦"]'
+      ) as HTMLButtonElement;
+      await act(async () => {
+        todoDeleteBtn.click();
+      });
+
+      expect(customWorkspaceTags.value).toEqual([]);
+      expect(container.querySelector('[data-testid="settings-tag-row"][data-tag="待辦"]')).toBeNull();
+      expect(container.querySelector('[data-testid="settings-tag-delete-confirm"]')).toBeNull();
+      expect(deleteWorkspaceTagSpy).toHaveBeenCalledTimes(0);
+
+      // (b) 跨工作區切換瞬態隔離：currentWorkspaceId 已切換為 ws-other，但 workspaceMeta 仍停留在舊空間 WORKSPACE_ID
+      render(null, container);
+      currentWorkspaceId.value = 'ws-other';
+      settingsTargetMenu.value = 'tags';
+      await act(async () => {
+        render(<WorkspaceSettings onClose={vi.fn()} onSaveAiSettings={vi.fn()} />, container);
+      });
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      expect(container.querySelector('[data-testid="settings-tag-row"][data-tag="AI"]')).toBeNull();
+      expect(container.querySelector('[data-testid="settings-tags-empty"]')).toBeTruthy();
+
+      // (c) Viewer 權限防護：role === 'viewer' 時 count > 0 的刪除鈕為 disabled 且不展開確認列
+      render(null, container);
+      currentWorkspaceId.value = WORKSPACE_ID;
+      vi.spyOn(ApiService, 'listWorkspaces').mockResolvedValue([
+        {
+          id: WORKSPACE_ID,
+          name: '唯讀協作空間',
+          type: 'team',
+          role: 'viewer',
+          memberCount: 2,
+        } as any,
+      ]);
+      settingsTargetMenu.value = 'tags';
+      await act(async () => {
+        render(<WorkspaceSettings onClose={vi.fn()} onSaveAiSettings={vi.fn()} />, container);
+      });
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 10));
+      });
+
+      const viewerAiDeleteBtn = container.querySelector(
+        '[data-testid="settings-tag-delete-btn"][data-tag="AI"]'
+      ) as HTMLButtonElement;
+      expect(viewerAiDeleteBtn).toBeTruthy();
+      expect(viewerAiDeleteBtn.disabled).toBe(true);
+      await act(async () => {
+        viewerAiDeleteBtn.click();
+      });
+      expect(container.querySelector('[data-testid="settings-tag-delete-confirm"]')).toBeNull();
+      expect(deleteWorkspaceTagSpy).toHaveBeenCalledTimes(0);
+
+      // (d) Sidebar 標籤搜尋 Popover 輸入既有文章標籤 ai / #AI 按 Enter -> 切換篩選且不污染 customWorkspaceTags
+      render(null, container);
+      customWorkspaceTags.value = [];
+      activeTag.value = null;
+      activeFolderId.value = 'all';
+
+      await act(async () => {
+        render(
+          <Sidebar
+            folders={[]}
+            docMeta={docMetaMap}
+            currentWorkspaceId={WORKSPACE_ID}
+            onSelectDoc={vi.fn()}
+            onNewDoc={vi.fn()}
+            onCreateFolder={vi.fn()}
+            onDeleteFolder={vi.fn()}
+          />,
+          container
+        );
+      });
+
+      const openPopoverBtn = container.querySelector(
+        'button[aria-label="搜尋或新增標籤"]'
+      ) as HTMLButtonElement;
+      expect(openPopoverBtn).toBeTruthy();
+      await act(async () => {
+        openPopoverBtn.click();
+      });
+
+      const popoverInput = container.querySelector('.popover-search-input') as HTMLInputElement;
+      expect(popoverInput).toBeTruthy();
+      await act(async () => {
+        popoverInput.value = 'ai';
+        popoverInput.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      await act(async () => {
+        popoverInput.dispatchEvent(
+          new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
+        );
+      });
+
+      expect(activeTag.value).toBe('AI');
+      expect(activeFolderId.value).toBe('tag:AI');
+      expect(customWorkspaceTags.value).toEqual([]);
+
+      // 再測帶井號的 #AI
+      activeTag.value = null;
+      activeFolderId.value = 'all';
+      await act(async () => {
+        const reopenBtn = container.querySelector(
+          'button[aria-label="搜尋或新增標籤"]'
+        ) as HTMLButtonElement;
+        if (!container.querySelector('.popover-search-input')) {
+          reopenBtn.click();
+        }
+      });
+      const popoverInput2 = container.querySelector('.popover-search-input') as HTMLInputElement;
+      expect(popoverInput2).toBeTruthy();
+      await act(async () => {
+        popoverInput2.value = '#AI';
+        popoverInput2.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      await act(async () => {
+        popoverInput2.dispatchEvent(
+          new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
+        );
+      });
+
+      expect(activeTag.value).toBe('AI');
+      expect(activeFolderId.value).toBe('tag:AI');
+      expect(customWorkspaceTags.value).toEqual([]);
+    });
+
+    it('TC-TAG-WS-05: 跨分頁 BroadcastChannel 接收 WORKSPACE_TAG_DELETED 即時同步 docMeta、開啟中文件、快取與篩選狀態並隔離跨空間廣播', async () => {
+      await withMockBroadcastChannel(async () => {
+        const aiDocs = buildThreeAiDocs().slice(0, 2);
+        const { docMetaMap, docsById } = setupWorkspaceMocks(aiDocs);
+        const putDocSpy = vi.spyOn(LocalDocStore, 'putDoc');
+        const getDocSpy = vi.spyOn(ApiService, 'getDoc');
+        const getMetaSpy = vi.spyOn(ApiService, 'getMeta');
+
+        customWorkspaceTags.value = ['AI', '保留'];
+        localStorage.setItem('nraft_workspace_tags', JSON.stringify(['AI', '保留']));
+
+        await act(async () => {
+          render(<App />, container);
+        });
+        await act(async () => {
+          await new Promise((r) => setTimeout(r, 40));
+        });
+
+        // 切換至 #AI 篩選並開啟 doc-ai-1 進入編輯器
+        const sidebarAiRow = findSidebarTagRow(container, 'AI');
+        expect(sidebarAiRow).toBeTruthy();
+        await act(async () => {
+          sidebarAiRow!.click();
+        });
+        await act(async () => {
+          findCardByTitle(container, 'AI 筆記一')!.click();
+        });
+        await act(async () => {
+          await new Promise((r) => setTimeout(r, 40));
+        });
+
+        expect(activeTag.value).toBe('AI');
+        expect(activeFolderId.value).toBe('tag:AI');
+        expect(currentDoc.value?.id).toBe('doc-ai-1');
+
+        // 預先模擬未開啟文件 doc-ai-2 已存在舊版快取於 sharedDocsCache
+        sharedDocsCache.value = {
+          ...sharedDocsCache.value,
+          'doc-ai-2': JSON.parse(JSON.stringify(docsById.get('doc-ai-2')!)),
+        };
+
+        const getMetaCallsBefore = getMetaSpy.mock.calls.length;
+        const getDocCallsBefore = getDocSpy.mock.calls.length;
+
+        // 模擬另一分頁已完成後端刪除，更新遠端資料狀態
+        for (const docId of ['doc-ai-1', 'doc-ai-2']) {
+          const prev = docsById.get(docId)!;
+          const updated: Document = {
+            ...JSON.parse(JSON.stringify(prev)),
+            tags: [],
+            updatedAt: prev.updatedAt + 1000,
+            blocks: prev.blocks.map((b) => ({
+              ...b,
+              content: b.content.replace(/#AI\s*/g, '').trim(),
+            })),
+          };
+          docsById.set(docId, updated);
+          docMetaMap[docId] = {
+            ...docMetaMap[docId],
+            tags: [],
+            updatedAt: updated.updatedAt,
+          };
+        }
+
+        const peerChannel = new MockBroadcastChannel(WORKSPACE_SYNC_CHANNEL_NAME);
+
+        // 先驗證：跨空間廣播與本分頁自身廣播必須被忽略
+        await act(async () => {
+          peerChannel.postMessage({
+            type: 'WORKSPACE_TAG_DELETED',
+            wsId: 'ws-unrelated',
+            tag: 'AI',
+            updatedDocIds: ['doc-ai-1'],
+            senderId: 'tab-other-peer',
+            timestamp: Date.now(),
+          });
+          peerChannel.postMessage({
+            type: 'WORKSPACE_TAG_DELETED',
+            wsId: WORKSPACE_ID,
+            tag: 'AI',
+            updatedDocIds: ['doc-ai-1'],
+            senderId: WORKSPACE_TAB_INSTANCE_ID,
+            timestamp: Date.now(),
+          });
+        });
+        expect(activeTag.value).toBe('AI');
+        expect(customWorkspaceTags.value).toContain('AI');
+        expect(getMetaSpy.mock.calls.length).toBe(getMetaCallsBefore);
+        expect(getDocSpy.mock.calls.length).toBe(getDocCallsBefore);
+
+        // 正式由另一分頁發送同空間 WORKSPACE_TAG_DELETED 廣播
+        await act(async () => {
+          peerChannel.postMessage({
+            type: 'WORKSPACE_TAG_DELETED',
+            wsId: WORKSPACE_ID,
+            tag: 'AI',
+            updatedDocIds: ['doc-ai-1', 'doc-ai-2'],
+            senderId: 'tab-other-peer',
+            timestamp: Date.now(),
+          });
+        });
+        await act(async () => {
+          await new Promise((r) => setTimeout(r, 40));
+        });
+
+        peerChannel.close();
+
+        // 驗證跨分頁完整同步
+        expect(customWorkspaceTags.value).toEqual(['保留']);
+        expect(activeTag.value).toBeNull();
+        expect(activeFolderId.value).toBe('all');
+        expect(localStorage.getItem('nraft_active_folder_id')).toBe('all');
+
+        expect(getMetaSpy.mock.calls.length).toBeGreaterThan(getMetaCallsBefore);
+        expect(workspaceMeta.value?.docMeta['doc-ai-1']?.tags).toEqual([]);
+        expect(workspaceMeta.value?.docMeta['doc-ai-2']?.tags).toEqual([]);
+
+        expect(getDocSpy).toHaveBeenCalledWith(WORKSPACE_ID, 'doc-ai-1');
+        expect(currentDoc.value?.id).toBe('doc-ai-1');
+        expect(currentDoc.value?.tags).toEqual([]);
+        expect(currentDoc.value?.blocks[0]?.content).not.toContain('#AI');
+        expect(sharedDocsCache.value['doc-ai-1']?.tags).toEqual([]);
+        expect(sharedDocsCache.value['doc-ai-2']).toBeUndefined();
+        expect(putDocSpy).toHaveBeenCalledWith(
+          expect.objectContaining({ id: 'doc-ai-1', tags: [] })
+        );
+      });
     });
   });
 });

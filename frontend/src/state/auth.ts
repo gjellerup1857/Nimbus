@@ -115,6 +115,16 @@ export const currentWorkspaceId = signal<string>(
 );
 export const authNoticeMessage = signal<string | null>(null);
 
+/**
+ * 集中式認證 Token 讀取 helper：優先安全讀取 token signal 與 localStorage
+ */
+export function getAuthToken(): string | null {
+  const stored = safeGetStorageItem('nraft_token');
+  if (stored && stored.length > 0) return stored;
+  const sigVal = token.value;
+  return typeof sigVal === 'string' && sigVal.length > 0 ? sigVal : null;
+}
+
 export function setAuthSession(newToken: string, user: User, wsId: string) {
   const prevToken = token.value;
   const prevWsId = currentWorkspaceId.value;

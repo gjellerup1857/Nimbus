@@ -1,5 +1,4 @@
 import { DocSummary, Folder } from '../types';
-import { normalizeFolderId } from '../state/docs';
 
 export interface FolderColorPreset {
   id: string;
@@ -33,14 +32,83 @@ export const FOLDER_ICON_PRESETS: Array<{ value: string; label: string }> = [
   { value: '🌿', label: '生活' },
 ];
 
-export function cleanActiveFolders(folders: Folder[]): Folder[] {
-  return (folders || [])
-    .filter((f) => f && f.id && f.id !== 'folder-root' && f.name !== '根目錄' && (!f.deletedAt || f.deletedAt === 0))
-    .slice()
-    .sort((a, b) => (a.order || 0) - (b.order || 0));
+/**
+ * 將父資料夾 ID 去除前後空白，並將 ""、"folder-root"、"root" 統一正規化為 ""（頂層）。
+ */
+export function normalizeFolderParentId(id?: string | null): string {
+  if (!id) return '';
+  const trimmed = id.trim();
+  if (!trimmed || trimmed === 'folder-root' || trimmed === 'root') return '';
+  return trimmed;
 }
 
-export function buildFolderHierarchy(folders: Folder[]): {
+/**
+ * 判斷資料夾排序值是否為合法有限正數（order > 0）。
+ */
+export function hasPositiveFolderOrder(order?: number): boolean {
+  return typeof order === 'number' && Number.isFinite(order) && order > 0;
+}
+
+/**
+ * 嚴格弱序（Strict Weak Ordering）資料夾比較器，與後端 sortFoldersStable 數學同構：
+ * 1. 具有限正數 order > 0 者排於前方，依 a.order - b.order 升序；
+ * 2. 未指派（!Number.isFinite(order) || order <= 0）者排於後方；
+ * 3. 同權重回傳 0，由穩定排序保留原始相對順序。
+ */
+export function compareFoldersStable(
+  a: Pick<Folder, 'order'>,
+  b: Pick<Folder, 'order'>
+): number {
+  const aValid = hasPositiveFolderOrder(a?.order);
+  const bValid = hasPositiveFolderOrder(b?.order);
+  if (aValid && bValid) {
+    return (a.order as number) - (b.order as number);
+  }
+  if (aValid !== bValid) {
+    return aValid ? -1 : 1;
+  }
+  return 0;
+}
+
+/**
+ * 以嚴格弱序穩定排序資料夾陣列（不 mutate 原陣列）。
+ */
+export function sortFoldersStable<T extends Pick<Folder, 'order'>>(
+  folders?: readonly T[] | null
+): T[] {
+  if (!Array.isArray(folders) || folders.length === 0) return [];
+  if (folders.length === 1) return [folders[0]];
+  return folders.slice().sort(compareFoldersStable);
+}
+
+export function cleanActiveFolders(folders?: readonly Folder[] | null): Folder[] {
+  if (!Array.isArray(folders) || folders.length === 0) return [];
+  return sortFoldersStable(
+    folders.filter(
+      (f) =>
+        Boolean(f) &&
+        Boolean(f.id) &&
+        f.id !== 'folder-root' &&
+        f.name !== '根目錄' &&
+        (!f.deletedAt || f.deletedAt <= 0)
+    )
+  );
+}
+
+/**
+ * 取得指定父層底下的活躍兄弟資料夾，依嚴格弱序穩定排序，供拖放與重排計算共用。
+ */
+export function getSortedSiblingFolders(
+  folders: readonly Folder[] | undefined | null,
+  parentId?: string | null
+): Folder[] {
+  const targetParent = normalizeFolderParentId(parentId);
+  return cleanActiveFolders(folders).filter(
+    (f) => normalizeFolderParentId(f.parentId) === targetParent
+  );
+}
+
+export function buildFolderHierarchy(folders?: readonly Folder[] | null): {
   rootFolders: Folder[];
   childrenMap: Record<string, Folder[]>;
   folderMap: Record<string, Folder>;
@@ -54,7 +122,7 @@ export function buildFolderHierarchy(folders: Folder[]): {
   const rootFolders: Folder[] = [];
   const childrenMap: Record<string, Folder[]> = {};
   for (const f of clean) {
-    const pid = normalizeFolderId(f.parentId);
+    const pid = normalizeFolderParentId(f.parentId);
     if (!pid || !folderMap[pid] || pid === f.id) {
       rootFolders.push(f);
     } else {
@@ -94,12 +162,12 @@ export function getAncestorFolderIds(folders: Folder[], folderId: string): strin
   const { folderMap } = buildFolderHierarchy(folders);
   const ancestors: string[] = [];
   const visited = new Set<string>([folderId]);
-  let curr = folderMap[folderId]?.parentId ? normalizeFolderId(folderMap[folderId].parentId) : '';
+  let curr = folderMap[folderId]?.parentId ? normalizeFolderParentId(folderMap[folderId].parentId) : '';
 
   while (curr && !visited.has(curr) && folderMap[curr]) {
     visited.add(curr);
     ancestors.unshift(curr);
-    curr = folderMap[curr].parentId ? normalizeFolderId(folderMap[curr].parentId) : '';
+    curr = folderMap[curr].parentId ? normalizeFolderParentId(folderMap[curr].parentId) : '';
   }
   return ancestors;
 }
@@ -117,13 +185,13 @@ export function computeFolderDeletionStats(
   const clean = cleanActiveFolders(folders);
   const descendantSet = collectDescendantFolderIds(clean, folderId);
   const subtreeSet = new Set<string>([folderId, ...descendantSet]);
-  const directChildCount = clean.filter((f) => normalizeFolderId(f.parentId) === folderId).length;
+  const directChildCount = clean.filter((f) => normalizeFolderParentId(f.parentId) === folderId).length;
 
   let directDocCount = 0;
   let totalDocCount = 0;
   for (const d of Object.values(docMeta || {})) {
     if (!d || (d.deletedAt && d.deletedAt > 0) || d.isSubDoc || d.parentDocId) continue;
-    const fId = normalizeFolderId(d.folderId);
+    const fId = normalizeFolderParentId(d.folderId);
     if (fId === folderId) {
       directDocCount += 1;
     }

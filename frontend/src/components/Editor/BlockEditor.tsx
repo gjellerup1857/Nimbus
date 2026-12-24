@@ -29,6 +29,7 @@ import {
   removeInlineLinkSelection,
   applyTextColorToSelection,
   getActiveInlineFormats,
+  sanitizeCssColorValue,
   InlineFormatState,
   ToggleableInlineFormat,
 } from '../../utils/inlineMarkdown';
@@ -115,6 +116,7 @@ import {
   docFindState,
 } from '../../state/ui';
 import {
+  extractInlineTagsFromBlocks,
   reconcileDocTagsOnBlocksChange,
   areTagListsEqual,
 } from '../../utils/inlineTags';
@@ -314,6 +316,17 @@ function areBlocksSemanticallyEqual(a?: Block[] | null, b?: Block[] | null): boo
   return true;
 }
 
+function deepCloneSafe<T>(value: T): T {
+  if (typeof structuredClone === 'function') {
+    try {
+      return structuredClone(value);
+    } catch {
+      // fallback for non-cloneable test mock fields
+    }
+  }
+  return JSON.parse(JSON.stringify(value));
+}
+
 /**
  * 高效能 Undo 快照複製：對不可變大型字串（如附件/圖片 Base64 fileData）共用參考，
  * 僅對可能包含巢狀陣列/物件之 meta 進行淺/結構化拷貝，消除打字每 800ms 同步 JSON.stringify 整篇文件的卡頓
@@ -337,10 +350,7 @@ function cloneBlocksForUndo(list: Block[]): Block[] {
       nextMeta.columnWidths = [...b.meta.columnWidths];
     }
     if (Array.isArray(b.meta.kanbanColumns)) {
-      nextMeta.kanbanColumns =
-        typeof structuredClone === 'function'
-          ? structuredClone(b.meta.kanbanColumns)
-          : JSON.parse(JSON.stringify(b.meta.kanbanColumns));
+      nextMeta.kanbanColumns = deepCloneSafe(b.meta.kanbanColumns);
     }
     if (Array.isArray(b.meta.reactions)) {
       nextMeta.reactions = [...b.meta.reactions];
@@ -572,9 +582,12 @@ export function BlockEditor({
   const [taskFlag, setTaskFlag] = useState(document.taskFlag ?? false);
   const [showCategoryMenu, setShowCategoryMenu] = useState(false);
 
-  // 清理舊版初始化時重複出現在首塊的文檔大標題（絕不誤刪非首塊或執行期的同名章節 heading）
+  // 清理舊版初始化時重複出現在首塊的文檔大標題（絕不誤刪非首塊或執行期的同名章節 heading），同時過濾損毀元素防禦協作通道異常資料
   const sanitizeInitialBlocks = (rawBlocks: Block[]): Block[] => {
-    let clean = rawBlocks.filter((b, idx) => !(idx === 0 && b.type === 'heading' && b.content === document.title));
+    const validBlocks = Array.isArray(rawBlocks)
+      ? rawBlocks.filter((b): b is Block => Boolean(b && typeof b === 'object' && typeof b.type === 'string'))
+      : [];
+    let clean = validBlocks.filter((b, idx) => !(idx === 0 && b.type === 'heading' && b.content === document.title));
     if (clean.length === 0) {
       clean = [{ id: 'blk-1', type: 'paragraph', content: '' }];
     }
@@ -619,7 +632,9 @@ export function BlockEditor({
   const [docCover, setDocCover] = useState<string | undefined>(document.coverUrl || document.coverImage);
   const [docBg, setDocBg] = useState<string | undefined>(document.docBg);
   const [docCardBg, setDocCardBg] = useState<string | undefined>(document.docCardBg);
-  const [docTextColor, setDocTextColor] = useState<string | undefined>(document.docTextColor);
+  const [docTextColor, setDocTextColor] = useState<string | undefined>(() =>
+    sanitizeCssColorValue(document.docTextColor)
+  );
   const [docFont, setDocFont] = useState<'System' | 'Serif' | 'Mono' | 'Rounded'>(
     document.docFont || (document.pageStyle?.fontFamily as any) || 'System'
   );
@@ -891,7 +906,10 @@ export function BlockEditor({
   const latestDocRef = useRef<Document>(document);
   latestDocRef.current = document;
   const lastSyncedBlocksRef = useRef<Block[] | null>(document.blocks || null);
+  const lastSeenExternalBlocksPropRef = useRef<Block[] | null>(document.blocks || null);
   const lastSyncedTitleRef = useRef<string>(document.title || '');
+  const lastSeenExternalTitlePropRef = useRef<string>(document.title || '');
+  const lastSeenExternalTagsPropRef = useRef<string[] | undefined>(document.tags);
   const titleInputRef = useRef<HTMLInputElement | null>(null);
   const lastMountedTitleElRef = useRef<HTMLInputElement | null>(null);
   const isTitleComposingRef = useRef<boolean>(false);
@@ -1112,25 +1130,29 @@ export function BlockEditor({
 
       channel.onmessage = (event) => {
         const data = event.data;
-        if (data?.type === 'COLLAB_UPDATE' && data.blocks) {
-          lastSyncedBlocksRef.current = data.blocks;
-          blocksRef.current = data.blocks;
-          setBlocks(data.blocks);
-          if (data.docTitle) {
-            lastSyncedTitleRef.current = data.docTitle;
-            lastLocalTitleRef.current = data.docTitle;
-            docTitleRef.current = data.docTitle;
-            setDocTitle(data.docTitle);
+        if (data?.type === 'COLLAB_UPDATE' && Array.isArray(data.blocks)) {
+          const sanitizedRemoteBlocks = sanitizeInitialBlocks(data.blocks);
+          lastSeenExternalBlocksPropRef.current = sanitizedRemoteBlocks;
+          lastSyncedBlocksRef.current = sanitizedRemoteBlocks;
+          blocksRef.current = sanitizedRemoteBlocks;
+          setBlocks(sanitizedRemoteBlocks);
+          const remoteTitle = typeof data.docTitle === 'string' && data.docTitle.trim() ? data.docTitle : null;
+          if (remoteTitle) {
+            lastSeenExternalTitlePropRef.current = remoteTitle;
+            lastSyncedTitleRef.current = remoteTitle;
+            lastLocalTitleRef.current = remoteTitle;
+            docTitleRef.current = remoteTitle;
+            setDocTitle(remoteTitle);
           }
           if (currentDoc.value && currentDoc.value.id === document.id) {
             currentDoc.value = {
               ...currentDoc.value,
-              title: data.docTitle || currentDoc.value.title,
-              blocks: data.blocks,
+              title: remoteTitle || currentDoc.value.title,
+              blocks: sanitizedRemoteBlocks,
             };
           }
           toastMessage.value = {
-            text: `協作者 ${data.author || '在線成員'} 正在即時編輯內文...`,
+            text: `協作者 ${typeof data.author === 'string' && data.author ? data.author : '在線成員'} 正在即時編輯內文...`,
           };
         }
       };
@@ -1148,7 +1170,10 @@ export function BlockEditor({
     redoStackRef.current = [];
     lastTextUndoPushRef.current = { blockIndex: -1, ts: 0 };
     lastSyncedTitleRef.current = document.title;
+    lastSeenExternalTitlePropRef.current = document.title;
     lastSyncedBlocksRef.current = document.blocks;
+    lastSeenExternalBlocksPropRef.current = document.blocks;
+    lastSeenExternalTagsPropRef.current = document.tags;
     lastLocalTitleRef.current = document.title;
     isTitleComposingRef.current = false;
     setDocTitle(document.title);
@@ -1183,10 +1208,11 @@ export function BlockEditor({
     const nextDivider = document.dividerStyle || 'line';
     const nextPreset = document.themePreset || document.pageStyle?.theme || 'Original';
     const nextFullWidth = document.fullWidth ?? document.pageStyle?.fullWidth ?? false;
+    const nextTextColor = sanitizeCssColorValue(document.docTextColor);
     setDocCover(nextCover);
     setDocBg(document.docBg);
     setDocCardBg(document.docCardBg);
-    setDocTextColor(document.docTextColor);
+    setDocTextColor(nextTextColor);
     setDocFont(nextFont);
     setDividerStyle(nextDivider);
     setThemePreset(nextPreset);
@@ -1194,7 +1220,7 @@ export function BlockEditor({
     docStyleRef.current = {
       docBg: document.docBg,
       docCardBg: document.docCardBg,
-      docTextColor: document.docTextColor,
+      docTextColor: nextTextColor,
       docCover: nextCover,
       dividerStyle: nextDivider,
       themePreset: nextPreset,
@@ -1214,44 +1240,255 @@ export function BlockEditor({
     };
   }, [document.id, flushPendingSave]);
 
-  // 同步外部對同一篇文件的 blocks / title 更新（採語義等價比對，杜絕自動存檔回傳同內容新陣列觸發重繪與游標跳動）
+  // 同步外部對同一篇文件的 blocks / title 更新（以獨立 lastSeenExternal*PropRef 嚴格區分外部 prop 真實變動與首幀非同步競態）
   useEffect(() => {
-    if (
+    let externalBlocksApplied = false;
+    const hasExternalBlocksPropChanged =
       Array.isArray(document.blocks) &&
-      document.blocks !== lastSyncedBlocksRef.current
-    ) {
-      lastSyncedBlocksRef.current = document.blocks;
-      const normalizedExternal =
-        document.blocks.length > 0
-          ? normalizeAndSyncBlocks(document.blocks)
-          : [{ id: 'blk-1', type: 'paragraph' as BlockType, content: '' }];
-      if (!areBlocksSemanticallyEqual(normalizedExternal, blocksRef.current)) {
-        blocksRef.current = normalizedExternal;
-        setBlocks(normalizedExternal);
+      document.blocks !== lastSeenExternalBlocksPropRef.current;
+
+    if (hasExternalBlocksPropChanged) {
+      lastSeenExternalBlocksPropRef.current = document.blocks;
+      if (document.blocks !== lastSyncedBlocksRef.current) {
+        lastSyncedBlocksRef.current = document.blocks;
+        const normalizedExternal =
+          document.blocks.length > 0
+            ? normalizeAndSyncBlocks(document.blocks)
+            : [{ id: 'blk-1', type: 'paragraph' as BlockType, content: '' }];
+        if (!areBlocksSemanticallyEqual(normalizedExternal, blocksRef.current)) {
+          // 外部權威變更了 blocks（如工作區級刪除標籤），取消待發的舊防抖存檔以免 500ms 後將舊內容倒寫回後端
+          if (saveTimerRef.current) {
+            clearTimeout(saveTimerRef.current);
+            saveTimerRef.current = null;
+          }
+          if (liveSyncTimerRef.current) {
+            clearTimeout(liveSyncTimerRef.current);
+            liveSyncTimerRef.current = null;
+          }
+          pendingSaveFlushRef.current = null;
+          blocksRef.current = normalizedExternal;
+          setBlocks(normalizedExternal);
+          externalBlocksApplied = true;
+        }
       }
     }
-    if (Array.isArray(document.tags) && !areTagListsEqual(document.tags, docTagsRef.current)) {
-      const normalizedDocBlocks =
-        Array.isArray(document.blocks) && document.blocks.length > 0
-          ? normalizeAndSyncBlocks(document.blocks)
-          : [{ id: 'blk-1', type: 'paragraph' as BlockType, content: '' }];
-      if (areBlocksSemanticallyEqual(normalizedDocBlocks, blocksRef.current)) {
-        docTagsRef.current = document.tags;
-        setDocTags(document.tags);
+
+    const hasExternalTagsPropChanged = document.tags !== lastSeenExternalTagsPropRef.current;
+    if (hasExternalTagsPropChanged) {
+      lastSeenExternalTagsPropRef.current = document.tags;
+    }
+
+    if (externalBlocksApplied || hasExternalTagsPropChanged) {
+      const nextExternalTags = Array.isArray(document.tags)
+        ? document.tags
+        : externalBlocksApplied
+          ? extractInlineTagsFromBlocks(blocksRef.current)
+          : null;
+      if (nextExternalTags && !areTagListsEqual(nextExternalTags, docTagsRef.current)) {
+        const normalizedDocBlocks =
+          Array.isArray(document.blocks) && document.blocks.length > 0
+            ? normalizeAndSyncBlocks(document.blocks)
+            : [{ id: 'blk-1', type: 'paragraph' as BlockType, content: '' }];
+        if (externalBlocksApplied || areBlocksSemanticallyEqual(normalizedDocBlocks, blocksRef.current)) {
+          docTagsRef.current = nextExternalTags;
+          setDocTags(nextExternalTags);
+        }
       }
     }
-    if (
+
+    const hasExternalTitlePropChanged =
       typeof document.title === 'string' &&
-      document.title !== lastSyncedTitleRef.current
-    ) {
-      lastSyncedTitleRef.current = document.title;
-      if (toEditableTitleValue(document.title) !== toEditableTitleValue(docTitleRef.current)) {
-        docTitleRef.current = document.title;
-        lastLocalTitleRef.current = document.title;
-        setDocTitle(document.title);
+      document.title !== lastSeenExternalTitlePropRef.current;
+    if (hasExternalTitlePropChanged) {
+      lastSeenExternalTitlePropRef.current = document.title;
+      if (document.title !== lastSyncedTitleRef.current) {
+        lastSyncedTitleRef.current = document.title;
+        if (toEditableTitleValue(document.title) !== toEditableTitleValue(docTitleRef.current)) {
+          docTitleRef.current = document.title;
+          lastLocalTitleRef.current = document.title;
+          setDocTitle(document.title);
+        }
       }
     }
   }, [document.blocks, document.title, document.tags]);
+
+  /**
+   * 將單一內容區塊的文字反白 Range 正規化至單一 [contenteditable="true"] 宿主內：
+   * 專門處理 Chrome/Safari 三擊全選單一區塊時，瀏覽器將 endContainer 置於下一區塊起點（endOffset === 0）
+   * 或父容器尾端邊界的情況，同時嚴格排除真正跨越多個含文字區塊的選取。
+   */
+  const normalizeSingleBlockSelectionRange = (
+    r: Range | null,
+    options?: { allowOuterStartRow?: boolean }
+  ): { range: Range; row: HTMLElement; editable: HTMLElement } | null => {
+    if (!r || r.collapsed || !(r.toString() || '').trim()) return null;
+    if (!r.startContainer.isConnected || !r.endContainer.isConnected) return null;
+
+    const container = blocksContainerRef.current;
+    if (!container) return null;
+
+    const getBlockRow = (n: Node | null) =>
+      (n?.nodeType === Node.ELEMENT_NODE ? (n as HTMLElement) : n?.parentElement)?.closest?.(
+        '.nraft-block-row'
+      ) as HTMLElement | null;
+    const getEditableHost = (n: Node | null) =>
+      (n?.nodeType === Node.ELEMENT_NODE ? (n as HTMLElement) : n?.parentElement)?.closest?.(
+        '[contenteditable="true"]'
+      ) as HTMLElement | null;
+
+    const startRow = getBlockRow(r.startContainer);
+    if (!startRow || !container.contains(startRow)) return null;
+    if (!options?.allowOuterStartRow && r.startContainer === startRow) return null;
+
+    const startEditable =
+      getEditableHost(r.startContainer) ||
+      (startRow.querySelector('[contenteditable="true"]') as HTMLElement | null);
+    if (!startEditable || !(startEditable.textContent || '').trim()) return null;
+
+    const endRow = getBlockRow(r.endContainer);
+    const endEditable = getEditableHost(r.endContainer);
+
+    // 1. 原本即嚴格落在同一區塊、同一可編輯節點內：直接回傳
+    if (startRow === endRow && startEditable === endEditable) {
+      return { range: r, row: startRow, editable: startEditable };
+    }
+
+    // 2. 處理三擊全選或尾端邊界溢出（僅允許 endContainer 位於 startEditable 之後或為其祖先）
+    const endRelPos = startEditable.compareDocumentPosition(r.endContainer);
+    const isEndAfterOrAncestor = Boolean(
+      (endRelPos & Node.DOCUMENT_POSITION_FOLLOWING) || (endRelPos & Node.DOCUMENT_POSITION_CONTAINS)
+    );
+    if (!isEndAfterOrAncestor) return null;
+
+    const isNextRowZeroBoundary = Boolean(endRow && endRow !== startRow && r.endOffset === 0);
+    const isSameRowOuterBoundary = Boolean(endRow && endRow === startRow && endEditable !== startEditable);
+    const isContainerTailBoundary = Boolean(
+      !endRow && (r.endContainer === container || r.endContainer.contains(startRow))
+    );
+
+    if (!isNextRowZeroBoundary && !isSameRowOuterBoundary && !isContainerTailBoundary) {
+      return null;
+    }
+
+    try {
+      const endPointRange = window.document.createRange();
+      endPointRange.setStart(r.endContainer, r.endOffset);
+      endPointRange.collapse(true);
+
+      // 2a. 若 endContainer 落在同一個 row 的其他節點（例如表格另一儲存格或 row 尾端）：確認未跨入其他有字 editable
+      if (isSameRowOuterBoundary) {
+        if (endEditable) {
+          if (r.endOffset !== 0) return null;
+          const endCellProbe = window.document.createRange();
+          endCellProbe.setStart(endEditable, 0);
+          endCellProbe.setEnd(r.endContainer, r.endOffset);
+          if ((endCellProbe.toString() || '').trim().length > 0) return null;
+        } else {
+          const allEditables = Array.from(startRow.querySelectorAll('[contenteditable="true"]')) as HTMLElement[];
+          const startEditIdx = allEditables.indexOf(startEditable);
+          if (startEditIdx >= 0) {
+            for (let i = startEditIdx + 1; i < allEditables.length; i++) {
+              const other = allEditables[i];
+              if (!(other.textContent || '').trim()) continue;
+              const otherRange = window.document.createRange();
+              otherRange.selectNode(other);
+              if (endPointRange.compareBoundaryPoints(Range.START_TO_START, otherRange) > 0) {
+                return null;
+              }
+            }
+          }
+        }
+      }
+
+      // 2b. 若 endRow 落在後續其他 block row：確認 r.endOffset === 0、endRow 內未選中任何字，且兩者間無含文字區塊
+      if (isNextRowZeroBoundary && endRow) {
+        const allRows = Array.from(container.querySelectorAll('.nraft-block-row')) as HTMLElement[];
+        const startIdx = allRows.indexOf(startRow);
+        const endIdx = allRows.indexOf(endRow);
+        if (startIdx < 0 || endIdx <= startIdx) return null;
+
+        for (let i = startIdx + 1; i < endIdx; i++) {
+          const midEditables = Array.from(
+            allRows[i].querySelectorAll('[contenteditable="true"]')
+          ) as HTMLElement[];
+          if (midEditables.some((el) => (el.textContent || '').trim().length > 0)) {
+            return null;
+          }
+        }
+
+        if (endEditable) {
+          const endLeadProbe = window.document.createRange();
+          endLeadProbe.setStart(endEditable, 0);
+          endLeadProbe.setEnd(r.endContainer, r.endOffset);
+          if ((endLeadProbe.toString() || '').trim().length > 0) {
+            return null;
+          }
+        } else {
+          const endEditables = Array.from(
+            endRow.querySelectorAll('[contenteditable="true"]')
+          ) as HTMLElement[];
+          for (const ed of endEditables) {
+            if (!(ed.textContent || '').trim()) continue;
+            const edRange = window.document.createRange();
+            edRange.selectNode(ed);
+            if (endPointRange.compareBoundaryPoints(Range.START_TO_START, edRange) > 0) {
+              return null;
+            }
+          }
+        }
+      }
+
+      // 2c. 若 endContainer 落在父容器（如 .nraft-editor__blocks）：確認沒有涵蓋任何後續含文字區塊
+      if (isContainerTailBoundary) {
+        if (r.endOffset <= 0) return null;
+        const allRows = Array.from(container.querySelectorAll('.nraft-block-row')) as HTMLElement[];
+        const startIdx = allRows.indexOf(startRow);
+        if (startIdx < 0) return null;
+
+        for (let i = startIdx + 1; i < allRows.length; i++) {
+          const nextRow = allRows[i];
+          const nextEditables = Array.from(
+            nextRow.querySelectorAll('[contenteditable="true"]')
+          ) as HTMLElement[];
+          if (!nextEditables.some((el) => (el.textContent || '').trim().length > 0)) {
+            continue;
+          }
+          const nextRange = window.document.createRange();
+          nextRange.selectNode(nextRow);
+          if (endPointRange.compareBoundaryPoints(Range.START_TO_START, nextRange) > 0) {
+            return null;
+          }
+        }
+      }
+
+      // 3. 安全收斂至 startEditable 結尾
+      const clamped = window.document.createRange();
+      if (startEditable.contains(r.startContainer)) {
+        clamped.setStart(r.startContainer, r.startOffset);
+      } else {
+        const headProbe = window.document.createRange();
+        headProbe.setStart(r.startContainer, r.startOffset);
+        headProbe.setEnd(startEditable, 0);
+        if ((headProbe.toString() || '').trim().length > 0) {
+          return null;
+        }
+        clamped.setStart(startEditable, 0);
+      }
+      clamped.setEnd(startEditable, startEditable.childNodes.length);
+
+      const clampedText = (clamped.toString() || '').trim();
+      const rawSelectedText = (r.toString() || '').trim();
+      const startEditableText = (startEditable.textContent || '').trim();
+      if (clamped.collapsed || !clampedText) return null;
+      if (rawSelectedText !== clampedText && !startEditableText.includes(clampedText)) {
+        return null;
+      }
+
+      return { range: clamped, row: startRow, editable: startEditable };
+    } catch {
+      return null;
+    }
+  };
 
   // 判斷目前原生 Selection 是否為「單一編輯區塊內的有效文字反白」（明確排除直接選取整個區塊與跨區塊選取）
   const resolveInlineSelectionCoords = (): { coords: { x: number; y: number }; blockIndex: number } | null => {
@@ -1271,34 +1508,13 @@ export function BlockEditor({
     }
 
     try {
-      const range = sel.getRangeAt(0);
-      const getEditableHost = (n: Node | null) =>
-        (n?.nodeType === Node.ELEMENT_NODE ? (n as HTMLElement) : n?.parentElement)?.closest?.(
-          '[contenteditable="true"]'
-        ) as HTMLElement | null;
-      const getBlockRow = (n: Node | null) =>
-        (n?.nodeType === Node.ELEMENT_NODE ? (n as HTMLElement) : n?.parentElement)?.closest?.(
-          '.nraft-block-row'
-        ) as HTMLElement | null;
-
-      const startHost = getEditableHost(range.startContainer);
-      const endHost = getEditableHost(range.endContainer);
-      const startRow = getBlockRow(range.startContainer);
-      const endRow = getBlockRow(range.endContainer);
-
-      // 必須嚴格位於編輯畫布內同一個區塊、同一個 contenteditable 宿主，且不是整塊 outer row 節點選取
-      if (
-        !startHost ||
-        startHost !== endHost ||
-        !startRow ||
-        startRow !== endRow ||
-        startRow.classList.contains('nraft-block-row--multi-selected') ||
-        range.startContainer === startRow ||
-        range.endContainer === startRow ||
-        !blocksContainerRef.current?.contains(startRow)
-      ) {
+      const normalized = normalizeSingleBlockSelectionRange(sel.getRangeAt(0), {
+        allowOuterStartRow: false,
+      });
+      if (!normalized || normalized.row.classList.contains('nraft-block-row--multi-selected')) {
         return null;
       }
+      const { range, row: startRow } = normalized;
 
       const rawIdx = startRow.getAttribute('data-block-index');
       const parsedIdx = rawIdx !== null ? parseInt(rawIdx, 10) : currentSelectedBlockIdx;
@@ -2151,8 +2367,21 @@ export function BlockEditor({
       nextStyle.docCardBg = safeUpdates.docCardBg;
     }
     if (safeUpdates.docTextColor !== undefined) {
-      setDocTextColor(safeUpdates.docTextColor);
-      nextStyle.docTextColor = safeUpdates.docTextColor;
+      const rawTextColor = typeof safeUpdates.docTextColor === 'string' ? safeUpdates.docTextColor.trim() : '';
+      if (rawTextColor === '') {
+        setDocTextColor(undefined);
+        nextStyle.docTextColor = undefined;
+        safeUpdates.docTextColor = '';
+      } else {
+        const sanitizedColor = sanitizeCssColorValue(rawTextColor);
+        if (sanitizedColor) {
+          setDocTextColor(sanitizedColor);
+          nextStyle.docTextColor = sanitizedColor;
+          safeUpdates.docTextColor = sanitizedColor;
+        } else {
+          delete safeUpdates.docTextColor;
+        }
+      }
     }
     if (safeUpdates.docCover !== undefined) {
       setDocCover(safeUpdates.docCover);
@@ -2516,6 +2745,7 @@ export function BlockEditor({
           content: '',
         };
         const updated = [newBlock];
+        blocksRef.current = updated;
         setBlocks(updated);
         triggerAutoSave(docTitle, updated);
         setCurrentSelectedBlockIdx(0);
@@ -2531,6 +2761,7 @@ export function BlockEditor({
             content: '',
           };
           const updated = [newBlock, ...blocks];
+          blocksRef.current = updated;
           setBlocks(updated);
           triggerAutoSave(docTitle, updated);
           setCurrentSelectedBlockIdx(0);
@@ -2623,6 +2854,7 @@ export function BlockEditor({
 
     updated.splice(index + 1, 0, newBlock);
     const synced = syncOrderedListMeta(updated);
+    blocksRef.current = synced;
     setBlocks(synced);
     setCurrentSelectedBlockIdx(index + 1);
     activeBlockIndex.value = index + 1;
@@ -2653,6 +2885,7 @@ export function BlockEditor({
       remaining.splice(adjustedInsertIdx, 0, ...moving);
 
       const normalized = normalizeAndSyncBlocks(remaining);
+      blocksRef.current = normalized;
       setBlocks(normalized);
       const nextSelected = new Set<number>();
       for (let k = 0; k < moving.length; k++) {
@@ -4916,35 +5149,15 @@ export function BlockEditor({
   const handleApplyInlineTextColor = (colorVal: string) => {
     if (isReadOnly || previewSnapshot.value) return;
 
-    const getBlockRow = (n: Node | null) =>
-      (n?.nodeType === Node.ELEMENT_NODE ? (n as HTMLElement) : n?.parentElement)?.closest?.(
-        '.nraft-block-row'
-      ) as HTMLElement | null;
-
-    const isValidEditorRange = (r: Range | null): r is Range => {
-      if (!r || r.collapsed || !(r.toString() || '').trim()) return false;
-      const startRow = getBlockRow(r.startContainer);
-      const endRow = getBlockRow(r.endContainer);
-      return Boolean(
-        startRow &&
-          startRow === endRow &&
-          r.startContainer.isConnected &&
-          r.endContainer.isConnected &&
-          blocksContainerRef.current?.contains(startRow)
-      );
-    };
-
     const sel = window.getSelection();
     const liveRange = sel && sel.rangeCount > 0 ? sel.getRangeAt(0) : null;
-    const targetRange = isValidEditorRange(liveRange)
-      ? liveRange
-      : isValidEditorRange(lastInlineSelectionRangeRef.current)
-        ? lastInlineSelectionRangeRef.current
-        : null;
+    const resolvedSelection =
+      normalizeSingleBlockSelectionRange(liveRange, { allowOuterStartRow: true }) ||
+      normalizeSingleBlockSelectionRange(lastInlineSelectionRangeRef.current, { allowOuterStartRow: true });
 
-    if (targetRange) {
-      const ownerRow = getBlockRow(targetRange.startContainer);
-      const rawIdx = ownerRow?.getAttribute('data-block-index');
+    if (resolvedSelection) {
+      const { range: targetRange, row: ownerRow } = resolvedSelection;
+      const rawIdx = ownerRow.getAttribute('data-block-index');
       const parsedIdx = rawIdx !== null && rawIdx !== undefined ? parseInt(rawIdx, 10) : currentSelectedBlockIdx;
       const ownerBlock = blocksRef.current[Number.isFinite(parsedIdx) ? parsedIdx : currentSelectedBlockIdx];
 
@@ -5161,7 +5374,7 @@ export function BlockEditor({
     if (Array.isArray(item.insertBlocks) && item.insertBlocks.length > 0) {
       pushUndoState();
       const clonedBlocks: Block[] = item.insertBlocks.map((b, idx) => ({
-        ...JSON.parse(JSON.stringify(b)),
+        ...deepCloneSafe(b),
         id: `blk-plg-${Date.now().toString(36)}-${idx}-${Math.random().toString(36).substring(2, 6)}`,
       }));
       const updated = [...latestBlocks];
@@ -5281,7 +5494,7 @@ export function BlockEditor({
   // 還原歷史快照
   const handleRestoreSnapshot = (snap: DocSnapshot) => {
     pushUndoState();
-    const restoredBlocks: Block[] = JSON.parse(JSON.stringify(snap.blocks));
+    const restoredBlocks: Block[] = deepCloneSafe(snap.blocks);
     docTitleRef.current = snap.title;
     blocksRef.current = restoredBlocks;
     setDocTitle(snap.title);
@@ -5969,8 +6182,8 @@ export function BlockEditor({
     [lightboxImages, activeLightboxIndex]
   );
 
-  // 原生 <dialog> showModal() 生命週期同步
-  useEffect(() => {
+  // 原生 <dialog> showModal() 生命週期同步（採 useLayoutEffect 零延遲同步開啟，避免高負載 rAF 延遲）
+  useLayoutEffect(() => {
     const dialog = imageLightboxDialogRef.current;
     if (!dialog) return;
     if (activeLightboxImage) {
@@ -6024,7 +6237,7 @@ export function BlockEditor({
   }, [activeLightboxImage, lightboxImages.length, stepImageLightbox]);
 
   const handleDownloadLightboxImage = useCallback(() => {
-    if (!activeLightboxImage?.content) return;
+    if (!activeLightboxImage?.content || !isSafeMediaUrl(activeLightboxImage.content)) return;
     const rawName = (activeLightboxImage.meta?.alt || '').trim();
     const fallbackExt = activeLightboxImage.content.startsWith('data:image/webp')
       ? 'webp'
@@ -6156,11 +6369,13 @@ export function BlockEditor({
           <div class="nui-shared-global-header">
             <div class="nui-shared-global-header__left">
               <button
+                type="button"
                 class="nui-sidebar-toggle-btn nui-sidebar-toggle-btn--floating"
                 onClick={() => (sidebarCollapsed.value = !sidebarCollapsed.value)}
                 title={sidebarCollapsed.value ? "展開側邊欄" : "收起側邊欄"}
+                aria-label={sidebarCollapsed.value ? "展開側邊欄" : "收起側邊欄"}
               >
-                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <rect x="3" y="3" width="18" height="18" rx="3" ry="3" />
                   <line x1="9" y1="3" x2="9" y2="21" />
                 </svg>
@@ -6177,6 +6392,7 @@ export function BlockEditor({
             <div class="nui-shared-global-header__right">
               {!token.value && (
                 <button
+                  type="button"
                   class="nui-shared-login-btn"
                   onClick={() => {
                     const currentUrl = window.location.href;
@@ -6190,6 +6406,7 @@ export function BlockEditor({
               )}
 
               <button
+                type="button"
                 class="nui-shared-action-btn nui-shared-share-pill"
                 onClick={() => {
                   setActiveRightPanel('share');
@@ -6238,17 +6455,20 @@ export function BlockEditor({
           <div class="nui-editor-global-header">
             <div class="nui-editor-global-header__left" style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
               <button
+                type="button"
                 class="nraft-editor-round-btn nui-back-btn"
                 onClick={handleBack}
                 title="返回檔案列表"
+                aria-label="返回檔案列表"
               >
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <polyline points="15 18 9 12 15 6" />
                 </svg>
               </button>
 
               {/* 280px 側邊面板開關按鈕 */}
               <button
+                type="button"
                 class={`nraft-editor-round-btn nui-drawer-toggle-btn ${!sidebarCollapsed.value && editorLeftSidebarMode.value === 'document' ? 'active' : ''}`}
                 onClick={() => {
                   if (sidebarCollapsed.value) {
@@ -6261,8 +6481,9 @@ export function BlockEditor({
                   }
                 }}
                 title={sidebarCollapsed.value ? "展開文件側邊面板 (大綱/任務/附件/搜尋)" : "收起文件側邊面板"}
+                aria-label={sidebarCollapsed.value ? "展開文件側邊面板 (大綱/任務/附件/搜尋)" : "收起文件側邊面板"}
               >
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
                   <rect x="3" y="3" width="18" height="18" rx="2" />
                   <line x1="9" y1="3" x2="9" y2="21" />
                 </svg>
@@ -6354,10 +6575,15 @@ export function BlockEditor({
         >
           <div
             onCopy={handleCopyBlocks}
-            class={`nraft-editor ${hasPageBreak ? 'nraft-editor--paginated' : ''} nraft-font-${docFont.toLowerCase()} ${docFullWidth ? 'nraft-editor--fullwidth' : ''} ${isSharedDocView.value ? 'nraft-editor--shared-view' : ''} ${isReadOnly ? 'nraft-editor--readonly' : ''}`}
+            class={`nraft-editor ${hasPageBreak ? 'nraft-editor--paginated' : ''} nraft-font-${docFont.toLowerCase()} ${docFullWidth || isSharedDocView.value ? 'nraft-editor--fullwidth' : ''} ${isSharedDocView.value ? 'nraft-editor--shared-view' : ''} ${isReadOnly ? 'nraft-editor--readonly' : ''} ${sanitizeCssColorValue(docTextColor) ? 'nraft-editor--custom-text-color' : ''}`}
             style={{
               ...(docCardBg ? { backgroundColor: docCardBg, '--nraft-page-card-bg': docCardBg } : {}),
-              ...(docTextColor ? { color: docTextColor } : {}),
+              ...(() => {
+                const safeTextColor = sanitizeCssColorValue(docTextColor);
+                return safeTextColor
+                  ? { color: safeTextColor, '--nraft-doc-text-color': safeTextColor }
+                  : {};
+              })(),
             } as any}
           >
             {/* 頁首微工具列：一鍵切換標準閱讀寬（780px）與寬版模式（1180px） */}
@@ -7328,8 +7554,9 @@ export function BlockEditor({
               class="strip-icon-btn"
               onClick={() => openInspectorDrawer('insert')}
               title="插入區塊"
+              aria-label="插入區塊"
             >
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <line x1="12" y1="5" x2="12" y2="19" />
                 <line x1="5" y1="12" x2="19" y2="12" />
               </svg>
@@ -7339,6 +7566,7 @@ export function BlockEditor({
               class="strip-icon-btn"
               onClick={() => openInspectorDrawer('format')}
               title="文字與段落格式"
+              aria-label="文字與段落格式"
             >
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M3 18L7.5 6L12 18" />
@@ -7352,8 +7580,9 @@ export function BlockEditor({
               class="strip-icon-btn"
               onClick={() => openInspectorDrawer('style')}
               title="文檔樣式與風格"
+              aria-label="文檔樣式與風格"
             >
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <circle cx="12" cy="12" r="9" />
                 <path d="M12 3a9 9 0 0 1 9 9h-9V3z" />
               </svg>
@@ -7363,8 +7592,9 @@ export function BlockEditor({
               class="strip-icon-btn"
               onClick={() => openInspectorDrawer('info')}
               title="文檔資訊"
+              aria-label="文檔資訊"
             >
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <circle cx="12" cy="12" r="10" />
                 <line x1="12" y1="16" x2="12" y2="12" />
                 <line x1="12" y1="8" x2="12.01" y2="8" stroke-width="2.5" />
@@ -7376,8 +7606,9 @@ export function BlockEditor({
               data-testid="collapsed-strip-comments-btn"
               onClick={openCommentsDrawer}
               title="展開評論側邊欄"
+              aria-label="展開評論側邊欄"
             >
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
               </svg>
             </button>
@@ -7782,13 +8013,15 @@ export function BlockEditor({
               </svg>
             </button>
 
-            <img
-              class="nraft-editor-image-lightbox__img"
-              data-testid="image-lightbox-img"
-              src={activeLightboxImage.content}
-              alt={activeLightboxImage.meta?.alt || '筆記圖片'}
-              draggable={false}
-            />
+            {isSafeMediaUrl(activeLightboxImage.content) && (
+              <img
+                class="nraft-editor-image-lightbox__img"
+                data-testid="image-lightbox-img"
+                src={activeLightboxImage.content}
+                alt={activeLightboxImage.meta?.alt || '筆記圖片'}
+                draggable={false}
+              />
+            )}
 
             <div class="nraft-editor-image-lightbox__bar" data-testid="image-lightbox-bar">
               {lightboxImages.length > 1 && (

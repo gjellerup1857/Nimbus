@@ -39,7 +39,17 @@ import {
   tasksRefreshTrigger,
 } from '../../state/ui';
 import { isMobile, isTabletDown, viewportWidth } from '../../state/responsive';
-import { AIChatImage, AIChatMessage, AIConversation, Document } from '../../types';
+import { AIChatImage, AIChatMessage, AIConversation, AIModelOption, AIProviderType, Document } from '../../types';
+import {
+  OPENROUTER_FREE_ROUTER_ID,
+  OPENROUTER_PRIVACY_SETTINGS_URL,
+  buildCleanChatHistory,
+  classifyAIErrorGuidance,
+  filterAndSortSelectableAIModels,
+  formatModelContextLength,
+  isOpenRouterFreeModel,
+  isUnsupportedChatModel,
+} from '../../utils/aiModels';
 import {
   AI_MAX_IMAGES_PER_MESSAGE,
   extractFilesFromDataTransfer,
@@ -74,7 +84,8 @@ import {
   isActiveTopLevelDoc,
 } from '../../utils/docFilter';
 import { parseMarkdownToBlocks } from '../../utils/markdownParser';
-import { isSafeMediaUrl } from '../../utils/inlineMarkdown';
+import { isSafeInlineUrl, isSafeMediaUrl } from '../../utils/inlineMarkdown';
+import { useClickOutside } from '../../hooks/useClickOutside';
 import { buildTodayScheduleString } from '../../utils/taskOverdue';
 import { playUISound } from '../../utils/soundHaptics';
 import { LocalDocStore } from '../../services/idb';
@@ -111,6 +122,75 @@ import {
 const GEMINI_DRAWER_DEFAULT_WIDTH = 416;
 const COMPACT_DESKTOP_DRAWER_DEFAULT_WIDTH = 340;
 const MAX_REFERENCED_DOCS = 5;
+const MAX_WORKSPACE_AI_CONTEXT_CHARS = 42000;
+
+interface WorkspaceDocContextSection {
+  header: string;
+  body: string;
+  plainLine?: string;
+}
+
+function joinDocSectionsWithCharLimit(
+  sections: readonly WorkspaceDocContextSection[],
+  maxChars = MAX_WORKSPACE_AI_CONTEXT_CHARS
+): string {
+  if (sections.length === 0) return '';
+  const fullTexts = sections.map((s) => (s.plainLine !== undefined ? s.plainLine : `${s.header}${s.body}`));
+  const rawJoined = fullTexts.join('\n\n');
+  if (rawJoined.length <= maxChars) {
+    return rawJoined;
+  }
+
+  const truncNotice = '\n\n...[工作區文件上下文過長，已依各篇比例節錄重點以符合模型上下文上限]';
+  const available = Math.max(0, maxChars - truncNotice.length);
+  const sepTotal = Math.max(0, (sections.length - 1) * 2);
+  const contentBudget = Math.max(0, available - sepTotal);
+
+  const indexed = fullTexts.map((text, idx) => ({ idx, len: text.length }));
+  indexed.sort((a, b) => a.len - b.len);
+
+  const allocations = new Array<number>(sections.length).fill(0);
+  let remainingBudget = contentBudget;
+  let remainingCount = sections.length;
+
+  for (const item of indexed) {
+    const fairShare = remainingCount > 0 ? Math.floor(remainingBudget / remainingCount) : 0;
+    const alloc = item.len <= fairShare ? item.len : Math.max(0, fairShare);
+    allocations[item.idx] = alloc;
+    remainingBudget = Math.max(0, remainingBudget - alloc);
+    remainingCount -= 1;
+  }
+
+  const excerptSuffix = '…（已節錄）';
+  const parts: string[] = [];
+  for (let i = 0; i < sections.length; i++) {
+    const s = sections[i];
+    const full = fullTexts[i];
+    const alloc = allocations[i];
+    if (alloc <= 0) continue;
+    if (alloc >= full.length) {
+      parts.push(full);
+      continue;
+    }
+    if (s.plainLine !== undefined) {
+      parts.push(full.slice(0, alloc));
+      continue;
+    }
+    if (alloc >= s.header.length + excerptSuffix.length + 1) {
+      const bodyLimit = alloc - s.header.length - excerptSuffix.length;
+      parts.push(`${s.header}${s.body.slice(0, bodyLimit)}${excerptSuffix}`);
+    } else {
+      const compactHeader = s.header.trimEnd();
+      parts.push(compactHeader.slice(0, alloc));
+    }
+  }
+
+  let result = parts.join('\n\n');
+  if (result.length > available) {
+    result = result.slice(0, available);
+  }
+  return `${result}${truncNotice}`;
+}
 
 type ChatMessage = AIChatMessage;
 
@@ -268,6 +348,7 @@ export function AIAssistant() {
   const [isStreaming, setIsStreaming] = useState(false);
   const [showQuickModelPopover, setShowQuickModelPopover] = useState(false);
   const [quickModelQuery, setQuickModelQuery] = useState('');
+  const [quickModelFilter, setQuickModelFilter] = useState<'all' | 'free'>('all');
   const [localDocsCache, setLocalDocsCache] = useState<Record<string, Document>>({});
 
   // Canvas 雙模式（右側抽屜 ↔ 全寬沉浸）與 D6 並排釘選狀態
@@ -559,41 +640,10 @@ export function AIAssistant() {
     };
   }, [contextMenu]);
 
-  // 模型快速切換 Popover：點擊模型列外任意區域自動關閉
-  useEffect(() => {
-    if (!showQuickModelPopover) return;
-    const handlePopoverOutsideMouseDown = (e: MouseEvent) => {
-      const target = e.target as Node | null;
-      if (target && modelRowRef.current?.contains(target)) return;
-      setShowQuickModelPopover(false);
-    };
-    document.addEventListener('mousedown', handlePopoverOutsideMouseDown);
-    return () => document.removeEventListener('mousedown', handlePopoverOutsideMouseDown);
-  }, [showQuickModelPopover]);
-
-  // 近 5 筆會話快速下拉膠囊：點擊外部自動收合
-  useEffect(() => {
-    if (!showRecentConvMenu) return;
-    const handleConvMenuOutside = (e: MouseEvent) => {
-      const target = e.target as Node | null;
-      if (target && recentConvWrapRef.current?.contains(target)) return;
-      setShowRecentConvMenu(false);
-    };
-    document.addEventListener('mousedown', handleConvMenuOutside);
-    return () => document.removeEventListener('mousedown', handleConvMenuOutside);
-  }, [showRecentConvMenu]);
-
-  // @ 引用文件 Popover：點擊外部自動收合
-  useEffect(() => {
-    if (!showDocRefPopover) return;
-    const handleDocRefOutside = (e: MouseEvent) => {
-      const target = e.target as Node | null;
-      if (target && docRefWrapRef.current?.contains(target)) return;
-      setShowDocRefPopover(false);
-    };
-    document.addEventListener('mousedown', handleDocRefOutside);
-    return () => document.removeEventListener('mousedown', handleDocRefOutside);
-  }, [showDocRefPopover]);
+  // 模型快速切換、近 5 筆會話與 @ 引用文件 Popover：統一複用 useClickOutside 偵測外部點擊收合
+  useClickOutside(modelRowRef, () => setShowQuickModelPopover(false), showQuickModelPopover);
+  useClickOutside(recentConvWrapRef, () => setShowRecentConvMenu(false), showRecentConvMenu);
+  useClickOutside(docRefWrapRef, () => setShowDocRefPopover(false), showDocRefPopover);
 
   // 切換至行動／平板窄螢幕時，自動由全寬模式退回抽屜模式
   useEffect(() => {
@@ -1034,7 +1084,7 @@ export function AIAssistant() {
       return { title: '全域知識庫', text: '', blockCount: 0, scope: 'workspace' };
     }
 
-    const docSections: string[] = [];
+    const docSections: WorkspaceDocContextSection[] = [];
     let totalBlocks = 0;
 
     for (const { summary: d, doc: docEntity } of finalTopCandidates) {
@@ -1045,17 +1095,18 @@ export function AIAssistant() {
           docMeta: docMetaMap,
           subDocsMap: workingMap,
         });
+        const header = `【文件《${docEntity.title || d.title || '未命名'}》】：\n`;
         if (body.trim()) {
-          docSections.push(`【文件《${docEntity.title || d.title || '未命名'}》】：\n${body}`);
+          docSections.push({ header, body });
         } else {
-          docSections.push(`【文件《${docEntity.title || d.title || '未命名'}》】：\n（目前沒有內容）`);
+          docSections.push({ header, body: '（目前沒有內容）' });
         }
       } else {
-        docSections.push(`- 文件《${d.title || '未命名'}》`);
+        docSections.push({ header: '', body: '', plainLine: `- 文件《${d.title || '未命名'}》` });
       }
     }
 
-    const fullText = docSections.join('\n\n');
+    const fullText = joinDocSectionsWithCharLimit(docSections, MAX_WORKSPACE_AI_CONTEXT_CHARS);
     return {
       title: `${workspaceMeta.value?.name || '工作區'} (${finalTopCandidates.length} 篇文件)`,
       text: fullText || finalTopCandidates.map(({ summary: d }) => `- 文件《${d.title || '未命名'}》`).join('\n'),
@@ -1489,21 +1540,30 @@ export function AIAssistant() {
     }
   };
 
-  const handleAction = async (action: string, customPrompt?: string, actionLabel?: string) => {
+  const handleAction = async (
+    action: string,
+    customPrompt?: string,
+    actionLabel?: string,
+    retryOptions?: {
+      images?: AIChatImage[];
+      overrideModel?: string;
+      overrideProvider?: AIProviderType;
+    }
+  ) => {
     // 同時檢查 state 與同步 ref 鎖，避免同一個 event tick 雙擊按鈕併發發出重複串流
     if (isStreaming || activeStreamAbortRef.current) return;
 
-    const userText = (customPrompt || prompt).trim();
-    const attachedImages = [...pendingImages];
-    const attachedRefDocIds = [...referencedDocIds];
+    const userText = (customPrompt !== undefined ? customPrompt : prompt).trim();
+    const attachedImages = retryOptions?.images ? [...retryOptions.images] : [...pendingImages];
+    const attachedRefDocIds = retryOptions?.images ? [] : [...referencedDocIds];
     if (!userText && attachedImages.length === 0 && action === 'qa') return;
 
     // 送出當下即擷取並清空本次草稿、待傳圖片與額外引用文件，避免 await resolveFullDocContext 期間新輸入遭誤清
-    const clearedDraftFromComposer = !customPrompt;
+    const clearedDraftFromComposer = customPrompt === undefined && !retryOptions?.images;
     if (clearedDraftFromComposer) {
       setPrompt('');
     }
-    if (attachedImages.length > 0) {
+    if (!retryOptions?.images && attachedImages.length > 0) {
       setPendingImages([]);
       setImageError(null);
     }
@@ -1622,11 +1682,16 @@ export function AIAssistant() {
     const wsCfg = workspaceMeta.value?.settings;
     const effectiveKey = customCfg.aiKey || wsCfg?.aiKey || '';
     const effectiveUrl = customCfg.aiBaseUrl || wsCfg?.aiBaseUrl || '';
-    const effectiveModel = customCfg.aiModel || wsCfg?.aiModel || '';
+    const rawEffectiveModel = (retryOptions?.overrideModel ?? (customCfg.aiModel || wsCfg?.aiModel || '')).trim();
     const effectiveProvider =
+      retryOptions?.overrideProvider ||
       customCfg.aiProvider ||
       wsCfg?.aiProvider ||
       inferAIProvider({ aiBaseUrl: effectiveUrl, aiKey: effectiveKey });
+    const effectiveModel =
+      effectiveProvider === 'openrouter' && rawEffectiveModel && isUnsupportedChatModel(rawEffectiveModel)
+        ? OPENROUTER_FREE_ROUTER_ID
+        : rawEffectiveModel;
     const resolvedModelLabel = effectiveKey
       ? effectiveModel || AI_PROVIDER_PRESETS[effectiveProvider].defaultModel || 'OpenRouter AI'
       : 'Smart AI (內建)';
@@ -1655,14 +1720,9 @@ export function AIAssistant() {
     persistConversationSnapshot(targetConvId, derivedTitle, baseMessages, resolvedModelLabel, callScope);
 
     let streamBuffer = '';
-    const historyPayload = prevSnapshot
-      .filter((m) => !isWelcomeMessage(m) && !m.isError && (m.content.trim() || (m.images && m.images.length > 0)))
-      .slice(-8)
-      .map((m) => ({
-        role: (m.role === 'ai' ? 'assistant' : 'user') as 'user' | 'assistant',
-        content: m.content,
-        images: m.images && m.images.length > 0 ? m.images.map((img) => img.dataUrl) : undefined,
-      }));
+    let streamResolvedModel: string | undefined;
+    let streamFallbackFrom: string | undefined;
+    const historyPayload = buildCleanChatHistory(prevSnapshot, 8);
 
     const isStaleOrDeleted = () =>
       controller.signal.aborted ||
@@ -1677,12 +1737,25 @@ export function AIAssistant() {
       if (deletedConvIdsRef.current.has(targetConvId)) return;
       if (storageScopeRef.current !== callScope) return;
       const partialMessages = baseMessages.map((m) =>
-        m.id === aiMsgId ? { ...m, content: streamBuffer } : m
+        m.id === aiMsgId
+          ? {
+              ...m,
+              content: streamBuffer,
+              resolvedModel: streamResolvedModel,
+              fallbackFrom: streamFallbackFrom,
+            }
+          : m
       );
       if (activeConversationIdRef.current === targetConvId) {
         setMessages(partialMessages);
       }
-      persistConversationSnapshot(targetConvId, derivedTitle, partialMessages, resolvedModelLabel, callScope);
+      persistConversationSnapshot(
+        targetConvId,
+        derivedTitle,
+        partialMessages,
+        streamResolvedModel || resolvedModelLabel,
+        callScope
+      );
     };
 
     const releaseStreamLock = () => {
@@ -1700,8 +1773,19 @@ export function AIAssistant() {
       if (isStaleOrDeleted()) return;
       if (activeConversationIdRef.current === targetConvId) {
         const snapshotText = streamBuffer;
+        const snapshotResolved = streamResolvedModel;
+        const snapshotFallback = streamFallbackFrom;
         setMessages((prev) =>
-          prev.map((m) => (m.id === aiMsgId ? { ...m, content: snapshotText } : m))
+          prev.map((m) =>
+            m.id === aiMsgId
+              ? {
+                  ...m,
+                  content: snapshotText,
+                  resolvedModel: snapshotResolved,
+                  fallbackFrom: snapshotFallback,
+                }
+              : m
+          )
         );
       }
     };
@@ -1713,7 +1797,13 @@ export function AIAssistant() {
       if (activeConversationIdRef.current === targetConvId) {
         setMessages(finalMessages);
       }
-      persistConversationSnapshot(targetConvId, derivedTitle, finalMessages, resolvedModelLabel, callScope);
+      persistConversationSnapshot(
+        targetConvId,
+        derivedTitle,
+        finalMessages,
+        streamResolvedModel || resolvedModelLabel,
+        callScope
+      );
     };
 
     await ApiService.streamAIChat(
@@ -1760,6 +1850,9 @@ export function AIAssistant() {
             finalizeAiMessage((m) => ({
               ...m,
               isError: true,
+              retryPrompt: userText,
+              retryAction: action,
+              retryImages: attachedImages.length > 0 ? attachedImages : undefined,
               content: '外部 AI 模型未返回文字內容，請檢查所選模型名稱是否支援聊天輸出或參數配置是否過低。',
             }));
             return;
@@ -1773,7 +1866,12 @@ export function AIAssistant() {
           streamBuffer = fallbackContent;
         }
 
-        finalizeAiMessage((m) => ({ ...m, content: streamBuffer }));
+        finalizeAiMessage((m) => ({
+          ...m,
+          content: streamBuffer,
+          resolvedModel: streamResolvedModel,
+          fallbackFrom: streamFallbackFrom,
+        }));
 
         // 若為提取待辦事項動作，自動將提取出的任務項目寫入使用者的代辦清單
         if (action === 'action_items' || userText.includes('待辦') || userText.includes('任務清單')) {
@@ -1788,10 +1886,27 @@ export function AIAssistant() {
         finalizeAiMessage((m) => ({
           ...m,
           isError: true,
+          retryPrompt: userText,
+          retryAction: action,
+          retryImages: attachedImages.length > 0 ? attachedImages : undefined,
           content: `呼叫 AI 失敗：${err.message || '請檢查 API Key、Base URL 或網路連線設定'}`,
         }));
       },
-      controller.signal
+      controller.signal,
+      {
+        onMeta: (meta) => {
+          if (isStaleOrDeleted()) return;
+          streamResolvedModel = meta.resolvedModel || streamResolvedModel;
+          streamFallbackFrom = meta.fallbackFrom || streamFallbackFrom;
+          if (
+            streamFallbackFrom &&
+            streamResolvedModel &&
+            streamResolvedModel !== streamFallbackFrom
+          ) {
+            flushStreamingToView();
+          }
+        },
+      }
     );
   };
 
@@ -1960,21 +2075,41 @@ export function AIAssistant() {
   };
 
   const handleQuickSwitchModel = (modelId: string) => {
-    const merged = saveAiCustomConfig({
-      ...aiCustomConfig.value,
+    const nextModel = modelId.trim();
+    const prevEffective = {
       ...(workspaceMeta.value?.settings || {}),
-      aiModel: modelId,
+      ...aiCustomConfig.value,
+    };
+    const prevModel = (prevEffective.aiModel || '').trim();
+    const modelChanged = prevModel.toLowerCase() !== nextModel.toLowerCase();
+    const merged = saveAiCustomConfig({
+      ...prevEffective,
+      aiModel: nextModel,
+      ...(modelChanged ? { aiReasoningEffort: '' as const } : {}),
     });
+    if (workspaceMeta.value) {
+      workspaceMeta.value = {
+        ...workspaceMeta.value,
+        settings: {
+          ...(workspaceMeta.value.settings || {}),
+          ...merged,
+        },
+      };
+    }
     const wsId = currentWorkspaceId.value || 'ws-default';
-    ApiService.updateSettings(wsId, { settings: { ...(workspaceMeta.value?.settings || {}), ...merged } })
-      .then((res) => {
-        if (res?.data?.workspaceId) {
-          workspaceMeta.value = { ...(workspaceMeta.value || res.data), settings: res.data.settings };
-        }
+    if (typeof ApiService?.updateSettings === 'function') {
+      ApiService.updateSettings(wsId, {
+        settings: { ...(workspaceMeta.value?.settings || {}), ...merged },
       })
-      .catch(() => {});
+        .then((res) => {
+          if (res?.data?.workspaceId) {
+            workspaceMeta.value = { ...(workspaceMeta.value || res.data), settings: res.data.settings };
+          }
+        })
+        .catch(() => {});
+    }
     setShowQuickModelPopover(false);
-    toastMessage.value = { text: `已切換 AI 模型為 ${modelId}` };
+    toastMessage.value = { text: `已切換 AI 模型為 ${nextModel}` };
   };
 
   const handleQuickFetchModels = async () => {
@@ -2154,15 +2289,80 @@ export function AIAssistant() {
     ...(workspaceMeta.value?.settings || {}),
     ...aiCustomConfig.value,
   };
+  const activeProvider = inferAIProvider(effectiveCfg);
   const hasExternalKey = Boolean((effectiveCfg.aiKey || '').trim());
   const rawModelName = (effectiveCfg.aiModel || '').trim();
+  const displayModelName =
+    activeProvider === 'openrouter' && rawModelName && isUnsupportedChatModel(rawModelName)
+      ? OPENROUTER_FREE_ROUTER_ID
+      : rawModelName;
   const activeModelName = hasExternalKey
-    ? rawModelName || AI_PROVIDER_PRESETS[inferAIProvider(effectiveCfg)].defaultModel || 'OpenRouter AI'
+    ? displayModelName || AI_PROVIDER_PRESETS[activeProvider].defaultModel || 'OpenRouter AI'
     : 'Smart AI (內建)';
-  const quickModelsList = aiAvailableModels.value.filter((m) => {
+
+  // 歷史地雷模型自癒：若 OpenRouter 舊設定殘留非對話模型（如 toolcall / lyria / guard），平滑修正為 openrouter/free 並持久化
+  useEffect(() => {
+    if (activeProvider !== 'openrouter') return;
+    if (!rawModelName || !isUnsupportedChatModel(rawModelName)) return;
+    const healed = saveAiCustomConfig({
+      ...effectiveCfg,
+      aiProvider: 'openrouter',
+      aiModel: OPENROUTER_FREE_ROUTER_ID,
+      aiReasoningEffort: '',
+    });
+    if (workspaceMeta.value) {
+      workspaceMeta.value = {
+        ...workspaceMeta.value,
+        settings: {
+          ...(workspaceMeta.value.settings || {}),
+          ...healed,
+        },
+      };
+    }
+    const wsId = currentWorkspaceId.value || 'ws-default';
+    if (token.value && typeof ApiService?.updateSettings === 'function') {
+      ApiService.updateSettings(wsId, {
+        settings: { ...(workspaceMeta.value?.settings || {}), ...healed },
+      })
+        .then((res) => {
+          if (res?.data?.workspaceId) {
+            workspaceMeta.value = { ...(workspaceMeta.value || res.data), settings: res.data.settings };
+          }
+        })
+        .catch(() => {});
+    }
+  }, [activeProvider, rawModelName, currentWorkspaceId.value]);
+
+  const selectableQuickModels = filterAndSortSelectableAIModels(aiAvailableModels.value, {
+    provider: activeProvider,
+    freeOnly: quickModelFilter === 'free',
+  });
+  const quickModelsWithRouter: AIModelOption[] =
+    activeProvider === 'openrouter' &&
+    quickModelFilter === 'free' &&
+    !selectableQuickModels.some((m) => m.id.trim().toLowerCase() === OPENROUTER_FREE_ROUTER_ID)
+      ? [
+          {
+            id: OPENROUTER_FREE_ROUTER_ID,
+            name: 'OpenRouter: Free Models Router',
+            pricing: { promptPerMillion: '$0', completionPerMillion: '$0', isFree: true },
+          },
+          ...selectableQuickModels,
+        ]
+      : selectableQuickModels;
+  const quickModelsList = quickModelsWithRouter.filter((m) => {
     const q = quickModelQuery.trim().toLowerCase();
     if (!q) return true;
-    return m.id.toLowerCase().includes(q) || m.name.toLowerCase().includes(q);
+    if (m.id.toLowerCase().includes(q) || m.name.toLowerCase().includes(q)) {
+      return true;
+    }
+    if (
+      m.id.trim().toLowerCase() === OPENROUTER_FREE_ROUTER_ID &&
+      '免費自動路由推薦'.includes(q)
+    ) {
+      return true;
+    }
+    return false;
   });
   const isCoarseNoHover =
     typeof window !== 'undefined' &&
@@ -2170,7 +2370,6 @@ export function AIAssistant() {
     window.matchMedia('(hover: none) and (pointer: coarse)').matches;
   // 僅於手機／平板窄視窗或純粗指標無懸停裝置啟用手機底部操作表；觸控螢幕桌機仍保留滑鼠右鍵選單
   const isTouchLikeDevice = isMobile.value || isTabletDown.value || isCoarseNoHover;
-  const activeProvider = inferAIProvider(effectiveCfg);
 
   // 輕量計算上下文來源微膠囊與 @ 引用候選文件清單（不執行重度內文擷取，不出現「上下文：」前綴）
   const { docMap: scopeDocMap, subDocIds: scopeSubDocIds } = buildMergedCacheSnapshot();
@@ -2391,6 +2590,7 @@ export function AIAssistant() {
                   class={`nraft-ai-assistant__conv-pill ${showRecentConvMenu ? 'is-open' : ''}`}
                   data-testid="ai-recent-conv-pill"
                   aria-expanded={showRecentConvMenu}
+                  aria-label="快速切換近期會話"
                   title="快速切換近期會話"
                   onClick={() => {
                     playUISound('click');
@@ -2585,10 +2785,31 @@ export function AIAssistant() {
                   {effectiveCfg.aiReasoningEffort && <span>Reasoning={effectiveCfg.aiReasoningEffort}</span>}
                 </div>
               )}
+              <div class="nraft-ai-model-popover__filters" role="group" aria-label="模型篩選">
+                <button
+                  type="button"
+                  class={`nraft-ai-model-popover__filter-chip ${quickModelFilter === 'all' ? 'is-active' : ''}`}
+                  data-testid="ai-quick-filter-all"
+                  aria-pressed={quickModelFilter === 'all'}
+                  onClick={() => setQuickModelFilter('all')}
+                >
+                  全部
+                </button>
+                <button
+                  type="button"
+                  class={`nraft-ai-model-popover__filter-chip ${quickModelFilter === 'free' ? 'is-active' : ''}`}
+                  data-testid="ai-quick-filter-free"
+                  aria-pressed={quickModelFilter === 'free'}
+                  onClick={() => setQuickModelFilter('free')}
+                >
+                  免費
+                </button>
+              </div>
               <div class="nraft-ai-model-popover__search-row">
                 <input
                   type="search"
                   placeholder="搜尋已載入模型..."
+                  aria-label="搜尋已載入模型"
                   value={quickModelQuery}
                   onInput={(e) => setQuickModelQuery((e.target as HTMLInputElement).value)}
                 />
@@ -2600,23 +2821,44 @@ export function AIAssistant() {
                   {aiModelsLoading.value ? '載入...' : '拉取即時模型'}
                 </button>
               </div>
-              {aiAvailableModels.value.length > 0 ? (
+              {quickModelsList.length > 0 ? (
                 <div class="nraft-ai-model-popover__list">
-                  {quickModelsList.slice(0, 40).map((m) => (
-                    <button
-                      key={m.id}
-                      type="button"
-                      class={`nraft-ai-model-popover__opt ${rawModelName === m.id ? 'is-active' : ''}`}
-                      onClick={() => handleQuickSwitchModel(m.id)}
-                    >
-                      <span class="opt-name">{m.name}</span>
-                      <span class="opt-id">{m.id}</span>
-                    </button>
-                  ))}
+                  {quickModelsList.slice(0, 40).map((m) => {
+                    const isFreeRouter = m.id.trim().toLowerCase() === OPENROUTER_FREE_ROUTER_ID;
+                    const isFree = isOpenRouterFreeModel(m);
+                    const ctxLabel = formatModelContextLength(m.contextLength);
+                    return (
+                      <button
+                        key={m.id}
+                        type="button"
+                        class={`nraft-ai-model-popover__opt ${displayModelName === m.id ? 'is-active' : ''}`}
+                        onClick={() => handleQuickSwitchModel(m.id)}
+                      >
+                        <div class="opt-head">
+                          <span class="opt-name">{m.name}</span>
+                          <span class="opt-badges">
+                            {isFreeRouter && (
+                              <span
+                                class="opt-tag opt-tag--recommended"
+                                title="免費自動路由 · 系統自動分流"
+                              >
+                                推薦
+                              </span>
+                            )}
+                            {isFree && <span class="opt-tag opt-tag--free">FREE</span>}
+                            {ctxLabel && <span class="opt-tag opt-tag--ctx">{ctxLabel}</span>}
+                          </span>
+                        </div>
+                        <span class="opt-id">{m.id}</span>
+                      </button>
+                    );
+                  })}
                 </div>
               ) : (
                 <div class="nraft-ai-model-popover__empty">
-                  點擊「拉取即時模型」即可直接從 {AI_PROVIDER_PRESETS[activeProvider].label} 載入最新可用清單
+                  {aiAvailableModels.value.length > 0
+                    ? '沒有符合條件的可用對話模型'
+                    : `點擊「拉取即時模型」即可直接從 ${AI_PROVIDER_PRESETS[activeProvider].label} 載入最新可用清單`}
                 </div>
               )}
             </div>
@@ -2855,6 +3097,20 @@ export function AIAssistant() {
                       </div>
                     )}
 
+                    {m.role === 'ai' &&
+                      !isWelcome &&
+                      !m.isError &&
+                      m.fallbackFrom &&
+                      m.resolvedModel &&
+                      m.resolvedModel !== m.fallbackFrom && (
+                        <div
+                          class="nraft-ai-assistant__fallback-badge"
+                          data-testid="ai-fallback-model-badge"
+                        >
+                          <span>原模型暫時異常，已自動由 {m.resolvedModel} 回覆</span>
+                        </div>
+                      )}
+
                     {isWelcome && isOnlyWelcome ? (
                       <div class="nraft-ai-welcome">
                         <div class="nraft-ai-welcome__sparkle" aria-hidden="true">
@@ -2934,18 +3190,101 @@ export function AIAssistant() {
                       </div>
                     )}
 
-                    {m.role === 'ai' && m.isError && !isStreaming && (
-                      <div class="nraft-ai-assistant__msg-toolbar">
-                        <button
-                          type="button"
-                          class="nraft-ai-assistant__tool-btn nraft-ai-assistant__tool-btn--primary"
-                          onClick={handleOpenAiSettings}
-                        >
-                          <SettingsIcon size={14} />
-                          <span>檢查 AI / OpenRouter 設定</span>
-                        </button>
-                      </div>
-                    )}
+                    {m.role === 'ai' && m.isError && !isStreaming && (() => {
+                      const errorGuidance = classifyAIErrorGuidance(m.content, {
+                        provider: activeProvider,
+                        model: displayModelName || activeModelName,
+                      });
+                      const retryPromptText = m.retryPrompt ?? m.promptUsed ?? '';
+                      const retryAct = m.retryAction || m.action || 'qa';
+                      const canRetryMsg =
+                        errorGuidance.canRetry &&
+                        Boolean(
+                          retryPromptText.trim() ||
+                            (m.retryImages && m.retryImages.length > 0) ||
+                            retryAct !== 'qa'
+                        );
+                      const canSwitchFreeRouter =
+                        activeProvider === 'openrouter' &&
+                        errorGuidance.canSwitchFreeRouter &&
+                        displayModelName.toLowerCase() !== OPENROUTER_FREE_ROUTER_ID;
+
+                      return (
+                        <Fragment>
+                          {errorGuidance.hint && (
+                            <div class="nraft-ai-assistant__error-guidance">
+                              {errorGuidance.hint}
+                            </div>
+                          )}
+                          <div class="nraft-ai-assistant__msg-toolbar nraft-ai-assistant__error-actions">
+                            {errorGuidance.kind === 'data_policy' && (() => {
+                              const rawPrivacyUrl = errorGuidance.privacyUrl || OPENROUTER_PRIVACY_SETTINGS_URL;
+                              const safePrivacyUrl = isSafeInlineUrl(rawPrivacyUrl)
+                                ? rawPrivacyUrl
+                                : OPENROUTER_PRIVACY_SETTINGS_URL;
+                              return isSafeInlineUrl(safePrivacyUrl) ? (
+                                <a
+                                  href={safePrivacyUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  class="nraft-ai-assistant__tool-btn nraft-ai-assistant__tool-btn--primary nraft-ai-assistant__error-link"
+                                  data-testid="ai-error-privacy-link"
+                                >
+                                  <GlobeIcon size={14} />
+                                  <span>前往 OpenRouter 隱私設定</span>
+                                </a>
+                              ) : null;
+                            })()}
+
+                            {canSwitchFreeRouter && (
+                              <button
+                                type="button"
+                                class="nraft-ai-assistant__tool-btn nraft-ai-assistant__tool-btn--todo"
+                                data-testid="ai-error-switch-free-router-btn"
+                                onClick={() => {
+                                  handleQuickSwitchModel(OPENROUTER_FREE_ROUTER_ID);
+                                  if (canRetryMsg) {
+                                    void handleAction(retryAct, retryPromptText, undefined, {
+                                      images: m.retryImages,
+                                      overrideModel: OPENROUTER_FREE_ROUTER_ID,
+                                      overrideProvider: 'openrouter',
+                                    });
+                                  }
+                                }}
+                              >
+                                <RefreshIcon size={13} />
+                                <span>改用免費自動路由（openrouter/free）</span>
+                              </button>
+                            )}
+
+                            {canRetryMsg && (
+                              <button
+                                type="button"
+                                class="nraft-ai-assistant__tool-btn"
+                                data-testid="ai-error-retry-btn"
+                                onClick={() => {
+                                  void handleAction(retryAct, retryPromptText, undefined, {
+                                    images: m.retryImages,
+                                  });
+                                }}
+                              >
+                                <RefreshIcon size={13} />
+                                <span>重試</span>
+                              </button>
+                            )}
+
+                            <button
+                              type="button"
+                              class="nraft-ai-assistant__tool-btn nraft-ai-assistant__tool-btn--primary"
+                              onClick={handleOpenAiSettings}
+                            >
+                              <SettingsIcon size={14} />
+                              <span>檢查 AI / OpenRouter 設定</span>
+                            </button>
+                          </div>
+                        </Fragment>
+                      );
+                    })()}
 
                     {m.role === 'ai' && m.content && !isWelcome && !m.isError && !isStreaming && (
                       <div class="nraft-ai-assistant__msg-toolbar">
@@ -3175,6 +3514,7 @@ export function AIAssistant() {
                             type="search"
                             class="nraft-ai-doc-ref-popover__search"
                             placeholder="搜尋工作區文件..."
+                            aria-label="搜尋工作區文件"
                             value={docRefQuery}
                             onInput={(e) => setDocRefQuery((e.target as HTMLInputElement).value)}
                           />

@@ -136,7 +136,7 @@ func (h *PublishHandler) PublishDoc(w http.ResponseWriter, r *http.Request) {
 			summary.PublicURL = publicURL
 			meta.DocMeta[docID] = summary
 			meta.UpdatedAt = nowMs
-			_ = storage.WriteJSONAtomic(metaPath, meta)
+			_ = writeWorkspaceMetaAtomic(h.DataDir, wsID, meta)
 		}
 	}
 	ownerEmail := ResolveWorkspaceOwnerEmail(h.DataDir, wsID)
@@ -174,14 +174,14 @@ func (h *PublishHandler) PublishDoc(w http.ResponseWriter, r *http.Request) {
 					s.PublicSlug = oldSlug
 					s.PublicURL = prevPublicURL
 					rbMeta.DocMeta[docID] = s
-					_ = storage.WriteJSONAtomic(metaPath, rbMeta)
+					_ = writeWorkspaceMetaAtomic(h.DataDir, wsID, rbMeta)
 				}
 			}
 			rbUnlock()
-			http.Error(w, `{"error":"此公開網址 Slug 已被其他工作區佔用，禁止覆寫"}`, http.StatusConflict)
+			writeErr(w, http.StatusConflict, "此公開網址 Slug 已被其他工作區佔用，禁止覆寫")
 			return
 		} else {
-			deployErr = err.Error()
+			deployErr = "雲端發佈同步失敗，已保留本機公開預覽"
 			publicURL = localPublicURL
 			log.Printf("[PublishDoc R2 Warning] 文檔 %s 直傳 Cloudflare R2 失敗: %v", docID, err)
 			// 失敗時將本地 PublicURL 回退為可存取的本機靜態路徑
@@ -197,7 +197,7 @@ func (h *PublishHandler) PublishDoc(w http.ResponseWriter, r *http.Request) {
 				if s, ok := fbMeta.DocMeta[docID]; ok && s.PublicSlug == slug {
 					s.PublicURL = localPublicURL
 					fbMeta.DocMeta[docID] = s
-					_ = storage.WriteJSONAtomic(metaPath, fbMeta)
+					_ = writeWorkspaceMetaAtomic(h.DataDir, wsID, fbMeta)
 				}
 			}
 			fbUnlock()
@@ -299,7 +299,7 @@ func (h *PublishHandler) Unpublish(w http.ResponseWriter, r *http.Request) {
 			summary.PublicURL = ""
 			meta.DocMeta[docID] = summary
 			meta.UpdatedAt = time.Now().UnixMilli()
-			_ = storage.WriteJSONAtomic(metaPath, meta)
+			_ = writeWorkspaceMetaAtomic(h.DataDir, wsID, meta)
 		}
 	}
 
@@ -516,7 +516,7 @@ func (h *PublishHandler) PublishFolder(w http.ResponseWriter, r *http.Request) {
 			}
 			logR2SyncErr("CleanupStaleSiteKeys", wsID, sitePrefix, h.R2Publisher.CleanupStaleKeys(r2Ctx, sitePrefix, keepR2Keys))
 		} else {
-			deployErr = err.Error()
+			deployErr = "雲端微站同步失敗，已保留本機公開預覽"
 			logR2SyncErr("PublishFiles", wsID, sitePrefix, err)
 		}
 	}
@@ -544,7 +544,8 @@ const publishSharedBlockStyles = `
     h3 { font-size: 1.3rem; margin: 22px 0 12px; }
     h4 { font-size: 1.12rem; margin: 18px 0 10px; }
     p { margin-bottom: 14px; font-size: 1.05rem; white-space: pre-wrap; word-break: break-word; }
-    pre { background: #0f172a; color: #f8fafc; padding: 16px; border-radius: 8px; overflow-x: auto; margin: 16px 0; }
+    pre { background: #0f172a; color: #e2e8f0; padding: 16px 18px; border-radius: 10px; overflow-x: auto; margin: 16px 0; border: 1px solid #1e293b; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 0.9rem; line-height: 1.65; tab-size: 2; }
+    pre code { background: transparent; color: inherit; padding: 0; font-family: inherit; font-size: inherit; display: block; white-space: pre; }
     code.inline-code { background: #f1f5f9; color: #be123c; padding: 0.12em 0.42em; border-radius: 4px; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 0.9em; }
     a.inline-link { color: #2563eb; text-decoration: underline; text-underline-offset: 2px; word-break: break-all; }
     .mention-chip { display: inline-flex; align-items: center; padding: 1px 7px; border-radius: 999px; background: #eef2ff; color: #3730a3; font-size: 0.9em; font-weight: 500; }
@@ -631,7 +632,6 @@ func RenderSingleHTML(doc model.Document) string {
   <title>%s - Nraft.do</title>
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="nraft-render-version" content="%s">
-  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/github.min.css">
   <style>
     * { box-sizing: border-box; }
     body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", sans-serif; width: 100%%; max-width: 100%%; margin: 0; padding: 32px 48px; line-height: 1.75; color: #1e293b; background: #ffffff; }
@@ -644,8 +644,6 @@ func RenderSingleHTML(doc model.Document) string {
     %s<h1>%s</h1>
     <div>%s</div>
   </article>
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
-  <script>hljs.highlightAll();</script>
 </body>
 </html>`, html.EscapeString(doc.Title), PublicHTMLRenderVersion, publishSharedBlockStyles, coverHTML, html.EscapeString(doc.Title), body.String())
 }
@@ -693,7 +691,6 @@ func RenderSitePageHTML(siteName string, currentDoc model.Document, allDocs []mo
   <title>%s | %s - Nraft.do</title>
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="nraft-render-version" content="%s">
-  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/github.min.css">
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; width: 100%%; max-width: 100%%; min-height: 100vh; color: #1e293b; background: #ffffff; display: flex; }
@@ -720,8 +717,6 @@ func RenderSitePageHTML(siteName string, currentDoc model.Document, allDocs []mo
     %s<h1>%s</h1>
     <article>%s</article>
   </main>
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
-  <script>hljs.highlightAll();</script>
 </body>
 </html>`, html.EscapeString(currentDoc.Title), html.EscapeString(siteName), PublicHTMLRenderVersion, publishSharedBlockStyles, html.EscapeString(siteName), navItems.String(), coverHTML, html.EscapeString(currentDoc.Title), body.String())
 }
@@ -904,94 +899,115 @@ func sanitizeCSSHexColor(raw string) string {
 	return ""
 }
 
+// replaceAllSubmatchSinglePass 使用 FindAllStringSubmatchIndex 單趟重建字串，徹底消除 ReplaceAllStringFunc 內重跑 FindStringSubmatch 的雙重正則開銷
+func replaceAllSubmatchSinglePass(input string, re *regexp.Regexp, repl func(s string, loc []int) string) string {
+	locs := re.FindAllStringSubmatchIndex(input, -1)
+	if len(locs) == 0 {
+		return input
+	}
+	var sb strings.Builder
+	sb.Grow(len(input) + len(locs)*32)
+	last := 0
+	for _, loc := range locs {
+		sb.WriteString(input[last:loc[0]])
+		sb.WriteString(repl(input, loc))
+		last = loc[1]
+	}
+	sb.WriteString(input[last:])
+	return sb.String()
+}
+
 func renderEscapedInlineStyles(escaped string) string {
 	if escaped == "" {
 		return ""
 	}
+	// 快速短路：純文字不含任何行內格式觸發字元時，零正則、零記憶體分配直接回傳
+	if !strings.ContainsAny(escaped, "`@[]=~*\x00") {
+		return escaped
+	}
+
 	var protected []string
 	stash := func(fragment string) string {
 		idx := len(protected)
 		protected = append(protected, fragment)
-		return fmt.Sprintf("\x00PH_%d\x00", idx)
+		return "\x00PH_" + strconv.Itoa(idx) + "\x00"
 	}
 
-	out := strings.ReplaceAll(escaped, "\x00", "")
+	out := escaped
+	if strings.IndexByte(out, 0) >= 0 {
+		out = strings.ReplaceAll(out, "\x00", "")
+	}
 
-	// 1. 優先保護行內代碼，避免內部的 **、*、~~、== 或 URL 被誤解析
-	out = reInlineCode.ReplaceAllStringFunc(out, func(m string) string {
-		sub := reInlineCode.FindStringSubmatch(m)
-		if len(sub) != 2 {
-			return m
-		}
-		return stash(fmt.Sprintf(`<code class="inline-code">%s</code>`, sub[1]))
-	})
+	// 1. 優先保護行內代碼，避免內部的 **、*、~~、== 或 URL 被誤解析（單趟 FindAllStringSubmatchIndex）
+	if strings.IndexByte(out, '`') >= 0 {
+		out = replaceAllSubmatchSinglePass(out, reInlineCode, func(s string, loc []int) string {
+			return stash(`<code class="inline-code">` + s[loc[2]:loc[3]] + `</code>`)
+		})
+	}
 
 	// 2. 保護雙向連結、日期晶片與成員晶片，並剝除評論外殼保留可格式化內文
-	out = reInlineMentionDoc.ReplaceAllStringFunc(out, func(m string) string {
-		sub := reInlineMentionDoc.FindStringSubmatch(m)
-		if len(sub) != 3 {
-			return m
+	if strings.Contains(out, "@[") {
+		out = replaceAllSubmatchSinglePass(out, reInlineMentionDoc, func(s string, loc []int) string {
+			return stash(`<span class="mention-chip">@` + s[loc[2]:loc[3]] + `</span>`)
+		})
+	}
+	if strings.Contains(out, "[[") {
+		out = replaceAllSubmatchSinglePass(out, reInlineBracketDoc, func(s string, loc []int) string {
+			return stash(`<span class="mention-chip">` + s[loc[2]:loc[3]] + `</span>`)
+		})
+	}
+	if strings.Contains(out, "@{") {
+		if strings.Contains(out, "@{date:") {
+			out = replaceAllSubmatchSinglePass(out, reInlineDateChip, func(s string, loc []int) string {
+				label := s[loc[2]:loc[3]]
+				if len(loc) >= 6 && loc[4] >= 0 && loc[5] > loc[4] {
+					label = s[loc[4]:loc[5]]
+				}
+				return stash(`<span class="mention-chip">📅 ` + label + `</span>`)
+			})
 		}
-		return stash(fmt.Sprintf(`<span class="mention-chip">@%s</span>`, sub[1]))
-	})
-	out = reInlineBracketDoc.ReplaceAllStringFunc(out, func(m string) string {
-		sub := reInlineBracketDoc.FindStringSubmatch(m)
-		if len(sub) != 3 {
-			return m
+		if strings.Contains(out, "@{member:") {
+			out = replaceAllSubmatchSinglePass(out, reInlineMemberChip, func(s string, loc []int) string {
+				label := s[loc[2]:loc[3]]
+				if len(loc) >= 6 && loc[4] >= 0 && loc[5] > loc[4] {
+					label = s[loc[4]:loc[5]]
+				}
+				return stash(`<span class="mention-chip">@` + label + `</span>`)
+			})
 		}
-		return stash(fmt.Sprintf(`<span class="mention-chip">%s</span>`, sub[1]))
-	})
-	out = reInlineDateChip.ReplaceAllStringFunc(out, func(m string) string {
-		sub := reInlineDateChip.FindStringSubmatch(m)
-		if len(sub) < 2 {
-			return m
+		if strings.Contains(out, "@{cmt:") {
+			out = reInlineCommentChip.ReplaceAllString(out, `$1`)
 		}
-		label := sub[1]
-		if len(sub) >= 3 && sub[2] != "" {
-			label = sub[2]
-		}
-		return stash(fmt.Sprintf(`<span class="mention-chip">📅 %s</span>`, label))
-	})
-	out = reInlineMemberChip.ReplaceAllStringFunc(out, func(m string) string {
-		sub := reInlineMemberChip.FindStringSubmatch(m)
-		if len(sub) < 2 {
-			return m
-		}
-		label := sub[1]
-		if len(sub) >= 3 && sub[2] != "" {
-			label = sub[2]
-		}
-		return stash(fmt.Sprintf(`<span class="mention-chip">@%s</span>`, label))
-	})
-	out = reInlineCommentChip.ReplaceAllString(out, `$1`)
+	}
 
 	// 3. 安全 Markdown 超連結 [text](url)（嚴格協議白名單，僅保護開關標籤保留文字內行內格式）
-	out = reInlineLink.ReplaceAllStringFunc(out, func(m string) string {
-		sub := reInlineLink.FindStringSubmatch(m)
-		if len(sub) != 3 {
-			return m
-		}
-		rawURL := strings.ReplaceAll(sub[2], "&amp;", "&")
-		if !isSafePublishHrefURL(rawURL) {
-			return m
-		}
-		safeHref := html.EscapeString(rawURL)
-		return stash(fmt.Sprintf(`<a class="inline-link" href="%s" target="_blank" rel="noopener noreferrer">`, safeHref)) + sub[1] + stash(`</a>`)
-	})
+	if strings.Contains(out, "](") {
+		out = replaceAllSubmatchSinglePass(out, reInlineLink, func(s string, loc []int) string {
+			text := s[loc[2]:loc[3]]
+			rawURL := strings.ReplaceAll(s[loc[4]:loc[5]], "&amp;", "&")
+			if !isSafePublishHrefURL(rawURL) {
+				return s[loc[0]:loc[1]]
+			}
+			safeHref := html.EscapeString(rawURL)
+			return stash(`<a class="inline-link" href="`+safeHref+`" target="_blank" rel="noopener noreferrer">`) + text + stash(`</a>`)
+		})
+	}
 
 	// 4. 螢光標示、行內文字顏色與底線（維持既有輸出格式完全向下相容）
-	out = reInlineHighlightTyped.ReplaceAllStringFunc(out, func(m string) string {
-		sub := reInlineHighlightTyped.FindStringSubmatch(m)
-		if len(sub) != 3 {
-			return m
+	if strings.Contains(out, "==") {
+		if strings.Contains(out, "==[hl:") {
+			out = replaceAllSubmatchSinglePass(out, reInlineHighlightTyped, func(s string, loc []int) string {
+				st, ok := publishHighlightStyles[s[loc[2]:loc[3]]]
+				if !ok {
+					st = publishHighlightStyles["yellow"]
+				}
+				return `<mark style="` + st + `padding:0.06em 0.22em;border-radius:3px;">` + s[loc[4]:loc[5]] + `</mark>`
+			})
 		}
-		st, ok := publishHighlightStyles[sub[1]]
-		if !ok {
-			st = publishHighlightStyles["yellow"]
+		if strings.Contains(out, "==") {
+			out = reInlineHighlightDefault.ReplaceAllString(out, `<mark style="background:#fef08a;color:#18181b;padding:0.06em 0.22em;border-radius:3px;">$1</mark>`)
 		}
-		return fmt.Sprintf(`<mark style="%spadding:0.06em 0.22em;border-radius:3px;">%s</mark>`, st, sub[2])
-	})
-	out = reInlineHighlightDefault.ReplaceAllString(out, `<mark style="background:#fef08a;color:#18181b;padding:0.06em 0.22em;border-radius:3px;">$1</mark>`)
+	}
 	for i := 0; i < 4 && strings.Contains(out, "[c:#"); i++ {
 		next := reInlineTextColor.ReplaceAllString(out, `<span style="color:$1;">$2</span>`)
 		if next == out {
@@ -1008,16 +1024,22 @@ func renderEscapedInlineStyles(escaped string) string {
 	}
 
 	// 5. 常用行內 Markdown（先粗體再斜體，避免 ** 衝突）
-	out = reInlineBold.ReplaceAllString(out, `<strong>$1</strong>`)
-	out = reInlineStrike.ReplaceAllString(out, `<del>$1</del>`)
-	out = reInlineItalic.ReplaceAllString(out, `<em>$1</em>`)
+	if strings.Contains(out, "**") {
+		out = reInlineBold.ReplaceAllString(out, `<strong>$1</strong>`)
+	}
+	if strings.Contains(out, "~~") {
+		out = reInlineStrike.ReplaceAllString(out, `<del>$1</del>`)
+	}
+	if strings.IndexByte(out, '*') >= 0 {
+		out = reInlineItalic.ReplaceAllString(out, `<em>$1</em>`)
+	}
 
-	// 6. 單趟正規式還原受保護片段（絕不重掃已替換內容，徹底防範佔位符指數級展開 DoS）
+	// 6. 單趟還原受保護片段（絕不重掃已替換內容，徹底防範佔位符指數級展開 DoS）
 	if len(protected) > 0 {
-		out = reInlinePlaceholder.ReplaceAllStringFunc(out, func(m string) string {
-			idx, err := strconv.Atoi(m[4 : len(m)-1])
+		out = replaceAllSubmatchSinglePass(out, reInlinePlaceholder, func(s string, loc []int) string {
+			idx, err := strconv.Atoi(s[loc[2]:loc[3]])
 			if err != nil || idx < 0 || idx >= len(protected) {
-				return m
+				return s[loc[0]:loc[1]]
 			}
 			return protected[idx]
 		})

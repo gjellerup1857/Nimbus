@@ -1103,6 +1103,7 @@ body.is-resizing-sidebar-section {
   }
 
   .nraft-sidebar__folder-row {
+    position: relative;
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -1115,7 +1116,8 @@ body.is-resizing-sidebar-section {
     cursor: pointer;
     transition:
       background-color var(--gm-duration-fast, 150ms) var(--gm-motion-emphasized),
-      color var(--gm-duration-fast, 150ms) var(--gm-motion-emphasized);
+      color var(--gm-duration-fast, 150ms) var(--gm-motion-emphasized),
+      opacity var(--gm-duration-fast, 150ms) var(--gm-motion-emphasized);
 
     &:hover {
       background: var(--gm-surface-container-high);
@@ -1141,6 +1143,36 @@ body.is-resizing-sidebar-section {
       background: var(--gm-primary-container);
       outline: 1.5px dashed var(--gm-primary);
       outline-offset: -1.5px;
+    }
+
+    &--dragging {
+      opacity: 0.45;
+    }
+
+    &--drop-before,
+    &--drop-after {
+      background: color-mix(in oklab, var(--gm-primary) 7%, transparent);
+    }
+
+    &--drop-before::before,
+    &--drop-after::after {
+      content: '';
+      position: absolute;
+      left: 10px;
+      right: 10px;
+      height: 2px;
+      border-radius: 9999px;
+      background: var(--gm-primary);
+      pointer-events: none;
+      z-index: 4;
+    }
+
+    &--drop-before::before {
+      top: -1px;
+    }
+
+    &--drop-after::after {
+      bottom: -1px;
     }
   }
 

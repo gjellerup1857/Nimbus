@@ -2,7 +2,6 @@ package handler
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,7 +9,6 @@ import (
 	"log"
 	"net"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"path/filepath"
 	"strings"
@@ -19,6 +17,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"nraft.do/backend/internal/auth"
 	"nraft.do/backend/internal/model"
+	"nraft.do/backend/internal/netutil"
 	"nraft.do/backend/internal/publish"
 	"nraft.do/backend/internal/storage"
 )
@@ -37,13 +36,7 @@ type PluginHandler struct {
 func (h *PluginHandler) resolveWorkspaceID(r *http.Request) (string, string) {
 	wsID := chi.URLParam(r, "ws")
 	userID := auth.GetUserID(r)
-	if wsID == "default" || wsID == "ws-default" || wsID == "" {
-		if userID != "" {
-			if u, _ := ResolveUserByID(h.DataDir, userID); u != nil && len(u.Workspaces) > 0 {
-				wsID = u.Workspaces[0]
-			}
-		}
-	}
+	wsID = resolveWorkspaceAlias(h.DataDir, wsID, userID)
 	return wsID, userID
 }
 
@@ -51,22 +44,20 @@ func (h *PluginHandler) resolveWorkspaceID(r *http.Request) (string, string) {
 func (h *PluginHandler) GetPlugins(w http.ResponseWriter, r *http.Request) {
 	wsID, userID := h.resolveWorkspaceID(r)
 	if !isSafeDocID(wsID) {
-		http.Error(w, `{"error":"Invalid workspace ID"}`, http.StatusBadRequest)
+		writeErr(w, http.StatusBadRequest, "Invalid workspace ID")
 		return
 	}
 
 	unlock := rLockWorkspace(h.DataDir, wsID)
 	defer unlock()
 
-	metaPath := filepath.Join(h.DataDir, "workspaces", wsID, "meta.json")
-	var meta model.WorkspaceMeta
-	_ = storage.ReadJSON(metaPath, &meta)
+	meta, _ := readMetaCopyCached(h.DataDir, wsID)
 
 	var wsRole string
 	if userID != "" {
 		wsRole, _, _ = getWorkspaceUserRoleLocked(h.DataDir, userID, wsID, &meta)
 		if wsRole == "" {
-			http.Error(w, `{"error":"Forbidden: 您沒有此工作區的檢視權限"}`, http.StatusForbidden)
+			writeErr(w, http.StatusForbidden, "Forbidden: 您沒有此工作區的檢視權限")
 			return
 		}
 	}
@@ -84,13 +75,9 @@ func (h *PluginHandler) GetPlugins(w http.ResponseWriter, r *http.Request) {
 		custom = append(custom, p)
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]interface{}{
-		"code": 0,
-		"data": map[string]interface{}{
-			"installedPlugins": installed,
-			"customPlugins":    custom,
-		},
+	writeOK(w, map[string]interface{}{
+		"installedPlugins": installed,
+		"customPlugins":    custom,
 	})
 }
 
@@ -167,7 +154,7 @@ func (h *PluginHandler) UpdatePlugins(w http.ResponseWriter, r *http.Request) {
 	}
 
 	meta.UpdatedAt = time.Now().UnixMilli()
-	_ = storage.WriteJSONAtomic(metaPath, meta)
+	_ = writeWorkspaceMetaAtomic(h.DataDir, wsID, meta)
 
 	ownerEmail := meta.OwnerEmail
 	if isOrphanLocalEmail(ownerEmail) {
@@ -182,91 +169,46 @@ func (h *PluginHandler) UpdatePlugins(w http.ResponseWriter, r *http.Request) {
 		dispatchWorkspaceMetaR2Sync(h.R2Queue, h.R2Publisher, h.DataDir, wsID, ownerEmail)
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]interface{}{
-		"code": 0,
-		"data": map[string]interface{}{
-			"installedPlugins": installedCopy,
-			"customPlugins":    customCopy,
-		},
+	writeOK(w, map[string]interface{}{
+		"installedPlugins": installedCopy,
+		"customPlugins":    customCopy,
 	})
 }
 
-// ValidateWebhookURL 執行嚴格的 SSRF 防護檢核，拒絕非 http/https、localhost、內網 IP 與雲端 Metadata 位址
+func (h *PluginHandler) webhookValidateOptions() netutil.ValidateOptions {
+	return netutil.ValidateOptions{
+		AllowHTTP:         true,
+		RequireHTTPS:      false,
+		AllowLocalhost:    h.AllowLoopbackForTest,
+		BlockPrivateHosts: true,
+	}
+}
+
+// ValidateWebhookURL 委託 netutil.ValidateExternalURL 執行嚴格 SSRF 防護檢核（絕不洩漏內網 IP）
 func (h *PluginHandler) ValidateWebhookURL(rawURL string) (*url.URL, error) {
 	trimmed := strings.TrimSpace(rawURL)
 	if trimmed == "" {
 		return nil, fmt.Errorf("Webhook URL 不得為空")
 	}
-	parsed, err := url.Parse(trimmed)
+	parsed, err := netutil.ValidateExternalURL(trimmed, h.webhookValidateOptions())
 	if err != nil {
-		return nil, fmt.Errorf("無效的 Webhook URL 格式")
-	}
-	scheme := strings.ToLower(parsed.Scheme)
-	if scheme != "http" && scheme != "https" {
-		return nil, fmt.Errorf("SSRF 防護：僅允許 http 或 https 協定，拒絕 %s", parsed.Scheme)
-	}
-	host := strings.TrimSpace(parsed.Hostname())
-	if host == "" {
-		return nil, fmt.Errorf("Webhook URL 缺少有效的主機名稱")
-	}
-	lowerHost := strings.ToLower(host)
-	if lowerHost == "metadata.google.internal" || lowerHost == "metadata" || strings.HasSuffix(lowerHost, ".internal") || strings.HasSuffix(lowerHost, ".local") {
-		return nil, fmt.Errorf("SSRF 防護：禁止存取內部主機名稱 (%s)", host)
-	}
-	if !h.AllowLoopbackForTest && (lowerHost == "localhost" || strings.HasSuffix(lowerHost, ".localhost")) {
-		return nil, fmt.Errorf("SSRF 防護：禁止存取 localhost 位址")
-	}
-
-	var ips []net.IP
-	if parsedIP := net.ParseIP(host); parsedIP != nil {
-		ips = []net.IP{parsedIP}
-	} else {
-		resolved, err := net.LookupIP(host)
-		if err != nil || len(resolved) == 0 {
-			return nil, fmt.Errorf("無法解析 Webhook 目標主機名稱 (%s)", host)
+		if errors.Is(err, netutil.ErrInvalidURL) {
+			return nil, fmt.Errorf("無效的 Webhook URL 格式")
 		}
-		ips = resolved
+		return nil, fmt.Errorf("SSRF 防護：%w", netutil.ErrBlockedAddress)
 	}
-
-	for _, ip := range ips {
-		if err := h.validateTargetIP(ip); err != nil {
-			return nil, err
-		}
-	}
-
 	return parsed, nil
 }
 
 func (h *PluginHandler) validateTargetIP(ip net.IP) error {
 	if ip == nil {
-		return fmt.Errorf("無效的 IP 位址")
+		return fmt.Errorf("SSRF 防護：%w", netutil.ErrBlockedAddress)
 	}
-	addr, ok := netip.AddrFromSlice(ip)
-	if !ok {
-		return fmt.Errorf("無效的 IP 位址 (%s)", ip.String())
-	}
-	addr = addr.Unmap()
-	if h.AllowLoopbackForTest && addr.IsLoopback() {
+	if h.AllowLoopbackForTest && netutil.IsLoopbackIP(ip) {
 		return nil
 	}
-	if addr.IsUnspecified() {
-		return fmt.Errorf("SSRF 防護：禁止存取未指定位址 (%s)", addr.String())
-	}
-	if addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() {
-		return fmt.Errorf("SSRF 防護：禁止存取 Link-Local / Cloud Metadata 位址 (%s)", addr.String())
-	}
-	if addr.IsPrivate() {
-		return fmt.Errorf("SSRF 防護：禁止存取私有內網位址 (%s)", addr.String())
-	}
-	if addr.IsMulticast() || addr.IsInterfaceLocalMulticast() {
-		return fmt.Errorf("SSRF 防護：禁止存取 Multicast 位址 (%s)", addr.String())
-	}
-	if addr.IsLoopback() {
-		return fmt.Errorf("SSRF 防護：禁止存取 Loopback 本機位址 (%s)", addr.String())
-	}
-	if isNonPublicIP(ip) {
-		return fmt.Errorf("SSRF 防護：禁止存取非公網保留位址 (%s)", addr.String())
+	if netutil.IsNonPublicIP(ip) {
+		return fmt.Errorf("SSRF 防護：%w", netutil.ErrBlockedAddress)
 	}
 	return nil
 }
@@ -275,19 +217,14 @@ func (h *PluginHandler) validateTargetIP(ip net.IP) error {
 func (h *PluginHandler) TriggerWebhook(w http.ResponseWriter, r *http.Request) {
 	wsID, userID := h.resolveWorkspaceID(r)
 	if !isSafeDocID(wsID) {
-		http.Error(w, `{"error":"Invalid workspace ID"}`, http.StatusBadRequest)
+		writeErr(w, http.StatusBadRequest, "Invalid workspace ID")
 		return
 	}
 
 	if userID != "" {
-		rUnlock := rLockWorkspace(h.DataDir, wsID)
-		metaPath := filepath.Join(h.DataDir, "workspaces", wsID, "meta.json")
-		var meta model.WorkspaceMeta
-		_ = storage.ReadJSON(metaPath, &meta)
-		wsRole, _, _ := getWorkspaceUserRoleLocked(h.DataDir, userID, wsID, &meta)
-		rUnlock()
+		wsRole, _, _ := getWorkspaceUserRoleCached(h.DataDir, userID, wsID)
 		if wsRole != "owner" && wsRole != "editor" {
-			http.Error(w, `{"error":"Forbidden: 僅限工作區編輯者或擁有者可觸發外部 Webhook"}`, http.StatusForbidden)
+			writeErr(w, http.StatusForbidden, "Forbidden: 僅限工作區編輯者或擁有者可觸發外部 Webhook")
 			return
 		}
 	}
@@ -303,18 +240,14 @@ func (h *PluginHandler) TriggerWebhook(w http.ResponseWriter, r *http.Request) {
 		Blocks        []model.Block `json:"blocks,omitempty"`
 		TriggeredAt   int64         `json:"triggeredAt,omitempty"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20)).Decode(&req); err != nil {
-		http.Error(w, `{"error":"Invalid webhook request payload"}`, http.StatusBadRequest)
+	if err := decodeJSON(w, r, 4<<20, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "Invalid webhook request payload")
 		return
 	}
 
 	validatedURL, err := h.ValidateWebhookURL(req.WebhookURL)
 	if err != nil {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusBadRequest)
-		_ = json.NewEncoder(w).Encode(map[string]interface{}{
-			"error": err.Error(),
-		})
+		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
@@ -337,62 +270,18 @@ func (h *PluginHandler) TriggerWebhook(w http.ResponseWriter, r *http.Request) {
 	}
 	payloadBytes, _ := json.Marshal(outboundPayload)
 
-	dialer := &net.Dialer{
-		Timeout:   5 * time.Second,
-		KeepAlive: 15 * time.Second,
+	noRedirect := func(redirectReq *http.Request, via []*http.Request) error {
+		// 嚴格停用 POST Webhook 自動跟隨 3xx 重導向並移除敏感標頭，防止 X-Nraft-Webhook-Secret 與文件內容外洩
+		redirectReq.Header.Del("X-Nraft-Webhook-Secret")
+		redirectReq.Header.Del("Authorization")
+		redirectReq.Header.Del("Cookie")
+		return fmt.Errorf("安全防護：Webhook 請求禁止自動跟隨重導向")
 	}
-	safeTransport := &http.Transport{
-		IdleConnTimeout: 15 * time.Second,
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			host, port, splitErr := net.SplitHostPort(addr)
-			if splitErr != nil {
-				return nil, fmt.Errorf("無效的連線目標位址: %v", splitErr)
-			}
-			var ips []net.IP
-			if parsedIP := net.ParseIP(host); parsedIP != nil {
-				ips = []net.IP{parsedIP}
-			} else {
-				resolved, lookupErr := net.DefaultResolver.LookupIP(ctx, "ip", host)
-				if lookupErr != nil || len(resolved) == 0 {
-					return nil, fmt.Errorf("無法解析目標主機 IP (%s)", host)
-				}
-				ips = resolved
-			}
-			for _, ip := range ips {
-				if ipErr := h.validateTargetIP(ip); ipErr != nil {
-					return nil, ipErr
-				}
-			}
-			var lastErr error
-			for _, ip := range ips {
-				conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
-				if dialErr == nil {
-					return conn, nil
-				}
-				lastErr = dialErr
-			}
-			if lastErr != nil {
-				return nil, lastErr
-			}
-			return nil, fmt.Errorf("無法連線至目標主機 (%s)", host)
-		},
-	}
-	defer safeTransport.CloseIdleConnections()
-
-	client := &http.Client{
-		Timeout:   8 * time.Second,
-		Transport: safeTransport,
-		CheckRedirect: func(redirectReq *http.Request, via []*http.Request) error {
-			// 嚴格停用 POST Webhook 自動跟隨 3xx 重導向並移除敏感標頭，防止 X-Nraft-Webhook-Secret 與文件內容外洩
-			redirectReq.Header.Del("X-Nraft-Webhook-Secret")
-			redirectReq.Header.Del("Authorization")
-			return fmt.Errorf("安全防護：Webhook 請求禁止自動跟隨重導向 (%s)", redirectReq.URL.Host)
-		},
-	}
+	client := netutil.NewSafeClientWithOptions(8*time.Second, 0, 0, h.webhookValidateOptions(), noRedirect)
 
 	httpReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, validatedURL.String(), bytes.NewReader(payloadBytes))
 	if err != nil {
-		http.Error(w, `{"error":"無法建立 Webhook 請求"}`, http.StatusBadRequest)
+		writeErr(w, http.StatusBadRequest, "無法建立 Webhook 請求")
 		return
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
@@ -405,24 +294,21 @@ func (h *PluginHandler) TriggerWebhook(w http.ResponseWriter, r *http.Request) {
 	resp, err := client.Do(httpReq)
 	durationMs := time.Since(start).Milliseconds()
 	if err != nil {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusBadGateway)
-		_ = json.NewEncoder(w).Encode(map[string]interface{}{
-			"error": fmt.Sprintf("Webhook 請求失敗: %v", err),
-		})
+		if errors.Is(err, netutil.ErrBlockedAddress) {
+			writeErr(w, http.StatusBadRequest, fmt.Sprintf("SSRF 防護：%s", netutil.ErrBlockedAddress.Error()))
+			return
+		}
+		log.Printf("[PluginWebhook Error] ws=%s plugin=%s host=%s err=%v", wsID, req.PluginID, validatedURL.Host, err)
+		writeErr(w, http.StatusBadGateway, "Webhook 目標連線失敗，請檢查目標服務狀態")
 		return
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]interface{}{
-		"code": 0,
-		"data": map[string]interface{}{
-			"statusCode": resp.StatusCode,
-			"status":     resp.Status,
-			"durationMs": durationMs,
-		},
+	writeOK(w, map[string]interface{}{
+		"statusCode": resp.StatusCode,
+		"status":     resp.Status,
+		"durationMs": durationMs,
 	})
 }
 
@@ -634,8 +520,11 @@ func (h *PluginHandler) ActivatePlugin(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		log.Printf("[PluginActivate Error] updateUsersLocked ws=%s plugin=%s err=%v", wsID, pluginID, err)
-		http.Error(w, `{"error":"更新帳號試用領取紀錄失敗"}`, http.StatusInternalServerError)
+		writeErr(w, http.StatusInternalServerError, "更新帳號試用領取紀錄失敗")
 		return
+	}
+	if claimedNow {
+		invalidateUserCache(h.DataDir)
 	}
 
 	if claimedNow {
@@ -656,7 +545,8 @@ func (h *PluginHandler) ActivatePlugin(w http.ResponseWriter, r *http.Request) {
 				}
 				return false, nil
 			})
-			http.Error(w, `{"error":"初始化工作區試用額度失敗，請稍後再試"}`, http.StatusInternalServerError)
+			invalidateUserCache(h.DataDir)
+			writeErr(w, http.StatusInternalServerError, "初始化工作區試用額度失敗，請稍後再試")
 			return
 		}
 

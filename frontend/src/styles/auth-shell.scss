@@ -1,0 +1,746 @@
+// ==============================================================================
+// Nraft.do — Ultra-Lightweight First-Paint Auth & Loading Shell Stylesheet
+// 專供首屏未登入（AuthPage）與初始載入骨架使用，編譯壓縮目標 < 15 KB。
+// 嚴格對齊 _tokens_gemini.scss (--gm-*)，所有暗色選擇器皆掛載於 html/:root/body。
+// ==============================================================================
+
+:root {
+  color-scheme: light;
+  color-scheme: only light;
+  background-color: var(--gm-surface-shell, #F0F4F9);
+
+  &[data-resolved-theme="light"],
+  &[data-theme="light"],
+  &.light-theme {
+    color-scheme: light;
+    color-scheme: only light;
+    background-color: var(--gm-surface-shell, #F0F4F9);
+  }
+
+  &[data-resolved-theme="dark"],
+  &[data-theme="dark"],
+  &.dark-theme {
+    color-scheme: dark;
+    background-color: var(--gm-surface-shell, #1E1F20);
+  }
+
+  --gm-surface-shell: #F0F4F9;
+  --gm-surface-canvas: #FFFFFF;
+  --gm-surface-container-low: #F8FAFD;
+  --gm-surface-container: #F0F4F9;
+  --gm-surface-container-high: #E4EAF3;
+  --gm-surface-elevated: #FFFFFF;
+  --gm-primary: #0B57D0;
+  --gm-primary-hover: #0842A0;
+  --gm-on-primary: #FFFFFF;
+  --gm-primary-container: #D3E3FD;
+  --gm-on-primary-container: #041E49;
+  --gm-on-surface: #1F1F1F;
+  --gm-on-surface-variant: #444746;
+  --gm-on-surface-muted: #5F6368;
+  --gm-outline: rgba(15, 23, 42, 0.16);
+  --gm-outline-variant: rgba(15, 23, 42, 0.08);
+  --gm-danger: #B3261E;
+  --gm-danger-container: #F9DEDC;
+  --gm-on-danger-container: #410E0B;
+  --gm-warning: #B06000;
+  --gm-warning-container: #FEEFC3;
+  --gm-on-warning-container: #3D2200;
+  --gm-sparkle-gradient: linear-gradient(135deg, #4285F4 0%, #9B72CB 50%, #D96570 100%);
+  --gm-radius-md: 12px;
+  --gm-radius-dialog: 28px;
+  --gm-radius-pill: 9999px;
+  --gm-elevation-1: 0 1px 2px rgba(15, 23, 42, 0.06), 0 1px 3px 1px rgba(15, 23, 42, 0.04);
+  --gm-elevation-2: 0 2px 6px 2px rgba(15, 23, 42, 0.06), 0 1px 2px rgba(15, 23, 42, 0.08);
+  --gm-elevation-3: 0 8px 24px 4px rgba(15, 23, 42, 0.08), 0 2px 6px rgba(15, 23, 42, 0.06);
+  --gm-motion-emphasized: cubic-bezier(0.2, 0, 0, 1);
+  --gm-duration-fast: 150ms;
+  --gm-duration-medium: 260ms;
+}
+
+:is(:root[data-resolved-theme="dark"], html[data-resolved-theme="dark"], html[data-theme="dark"], html.dark-theme, body.dark-theme) {
+  color-scheme: dark;
+  background-color: var(--gm-surface-shell, #1E1F20);
+  --gm-surface-shell: #1E1F20;
+  --gm-surface-canvas: #131314;
+  --gm-surface-container-low: #1B1C1E;
+  --gm-surface-container: #242628;
+  --gm-surface-container-high: #282A2C;
+  --gm-surface-elevated: #282A2C;
+  --gm-primary: #A8C7FA;
+  --gm-primary-hover: #C2D9FF;
+  --gm-on-primary: #062E6F;
+  --gm-primary-container: #004A77;
+  --gm-on-primary-container: #C2E7FF;
+  --gm-on-surface: #E3E3E3;
+  --gm-on-surface-variant: #C4C7C5;
+  --gm-on-surface-muted: #8E918F;
+  --gm-outline: rgba(227, 227, 227, 0.16);
+  --gm-outline-variant: rgba(227, 227, 227, 0.09);
+  --gm-danger: #F2B8B5;
+  --gm-danger-container: #8C1D18;
+  --gm-on-danger-container: #F9DEDC;
+  --gm-warning: #FDD663;
+  --gm-warning-container: #5C3D00;
+  --gm-on-warning-container: #FEEFC3;
+  --gm-sparkle-gradient: linear-gradient(135deg, #8AB4F8 0%, #C58AF9 50%, #F28B82 100%);
+  --gm-elevation-1: 0 1px 3px 1px rgba(0, 0, 0, 0.32), 0 1px 2px rgba(0, 0, 0, 0.44);
+  --gm-elevation-2: 0 2px 6px 2px rgba(0, 0, 0, 0.38), 0 1px 2px rgba(0, 0, 0, 0.50);
+  --gm-elevation-3: 0 8px 24px 4px rgba(0, 0, 0, 0.48), 0 2px 6px rgba(0, 0, 0, 0.56);
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  min-height: 100%;
+  background-color: var(--gm-surface-shell, #F0F4F9);
+  color: var(--gm-on-surface, #1F1F1F);
+  font-family: 'Inter', 'Noto Sans TC', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+#app {
+  min-height: 100dvh;
+  width: 100%;
+}
+
+// ==============================================================================
+// 首屏載入骨架 (Loading Shell / Magic Link Transition)
+// ==============================================================================
+.nui-boot-shell {
+  min-height: 100dvh;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  padding: 24px;
+  background: var(--gm-surface-shell, #F0F4F9);
+  color: var(--gm-on-surface, #1F1F1F);
+
+  &__logo {
+    width: 48px;
+    height: 48px;
+    border-radius: 14px;
+    background: var(--gm-surface-elevated);
+    border: 1px solid var(--gm-outline-variant);
+    box-shadow: var(--gm-elevation-1);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  &__text {
+    font-size: 0.9rem;
+    color: var(--gm-on-surface-variant);
+    font-weight: 500;
+  }
+
+  &__spinner {
+    width: 24px;
+    height: 24px;
+    border-radius: 50%;
+    border: 2.5px solid var(--gm-outline-variant);
+    border-top-color: var(--gm-primary);
+    animation: nui-boot-spin 0.75s linear infinite;
+  }
+}
+
+@keyframes nui-boot-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+// ==============================================================================
+// AuthPage（D5：雙主題柔和極光 ＋ 28px 對稱雙欄極簡登入卡）
+// ==============================================================================
+.nui-auth-page {
+  position: relative;
+  width: 100%;
+  height: 100dvh;
+  min-height: 100dvh;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  background: var(--gm-surface-shell, #F0F4F9);
+  color: var(--gm-on-surface, #1F1F1F);
+  padding: max(16px, env(safe-area-inset-top, 0px)) 16px max(16px, env(safe-area-inset-bottom, 0px));
+  overflow-y: auto;
+  overflow-x: hidden;
+  -webkit-overflow-scrolling: touch;
+  transition: background-color var(--gm-duration-medium, 260ms) var(--gm-motion-emphasized);
+
+  :is(body.dark-theme, html[data-resolved-theme="dark"]) & {
+    background: var(--gm-surface-canvas, #131314);
+    color: var(--gm-on-surface, #E3E3E3);
+  }
+
+  .nui-auth-aurora {
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    overflow: hidden;
+    z-index: 0;
+
+    .aurora-glow {
+      position: absolute;
+      border-radius: 50%;
+      filter: blur(96px);
+      opacity: 0.72;
+
+      &--emerald {
+        width: 580px;
+        height: 460px;
+        left: 6%;
+        top: -14%;
+        background: radial-gradient(circle, rgba(66, 133, 244, 0.18) 0%, rgba(155, 114, 203, 0.08) 55%, transparent 76%);
+      }
+
+      &--cyan {
+        width: 540px;
+        height: 440px;
+        right: 4%;
+        bottom: -16%;
+        background: radial-gradient(circle, rgba(20, 108, 46, 0.14) 0%, rgba(66, 133, 244, 0.07) 55%, transparent 76%);
+      }
+
+      &--violet {
+        width: 500px;
+        height: 380px;
+        left: 50%;
+        top: 50%;
+        transform: translate(-50%, -50%);
+        background: radial-gradient(circle, rgba(217, 101, 112, 0.11) 0%, rgba(155, 114, 203, 0.06) 55%, transparent 76%);
+      }
+    }
+
+    .aurora-grid-overlay {
+      position: absolute;
+      inset: 0;
+      background-image:
+        linear-gradient(to right, rgba(15, 23, 42, 0.035) 1px, transparent 1px),
+        linear-gradient(to bottom, rgba(15, 23, 42, 0.035) 1px, transparent 1px);
+      background-size: 48px 48px;
+      opacity: 0.65;
+    }
+
+    .aurora-vignette {
+      position: absolute;
+      inset: 0;
+      background: radial-gradient(circle at 50% 50%, transparent 52%, rgba(226, 232, 240, 0.42) 100%);
+    }
+
+    :is(body.dark-theme, html[data-resolved-theme="dark"]) & {
+      .aurora-glow {
+        opacity: 0.56;
+
+        &--emerald {
+          background: radial-gradient(circle, rgba(138, 180, 248, 0.22) 0%, rgba(197, 138, 249, 0.09) 55%, transparent 76%);
+        }
+
+        &--cyan {
+          background: radial-gradient(circle, rgba(109, 213, 140, 0.16) 0%, rgba(138, 180, 248, 0.08) 55%, transparent 76%);
+        }
+
+        &--violet {
+          background: radial-gradient(circle, rgba(242, 139, 130, 0.13) 0%, rgba(197, 138, 249, 0.07) 55%, transparent 76%);
+        }
+      }
+
+      .aurora-grid-overlay {
+        background-image:
+          linear-gradient(to right, rgba(255, 255, 255, 0.032) 1px, transparent 1px),
+          linear-gradient(to bottom, rgba(255, 255, 255, 0.032) 1px, transparent 1px);
+        opacity: 0.72;
+      }
+
+      .aurora-vignette {
+        background: radial-gradient(circle at 50% 50%, transparent 48%, rgba(8, 9, 11, 0.62) 100%);
+      }
+    }
+  }
+
+  .nui-auth-card {
+    position: relative;
+    z-index: 1;
+    width: min(460px, 92vw);
+    max-width: 94vw;
+    margin: auto 0;
+    background: var(--gm-surface-elevated, #FFFFFF);
+    backdrop-filter: blur(24px) saturate(140%);
+    -webkit-backdrop-filter: blur(24px) saturate(140%);
+    border: 1px solid var(--gm-outline-variant, rgba(15, 23, 42, 0.08));
+    border-radius: var(--gm-radius-dialog, 28px);
+    padding: 36px 32px 32px;
+    box-shadow: var(--gm-elevation-3);
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 24px;
+    text-align: center;
+    user-select: text;
+
+    @media (width < 768px) {
+      width: 100%;
+      max-width: 100%;
+      padding: 24px 20px 22px;
+    }
+
+    :is(body.dark-theme, html[data-resolved-theme="dark"]) & {
+      background: var(--gm-surface-shell, #1E1F20);
+      border-color: var(--gm-outline-variant, rgba(227, 227, 227, 0.09));
+    }
+
+    @media screen and (min-width: 880px) {
+      width: min(860px, 92vw);
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1.05fr);
+      gap: 44px;
+      padding: 46px 48px;
+      align-items: center;
+      text-align: left;
+    }
+
+    &__top-beam {
+      position: absolute;
+      top: 0;
+      left: 18%;
+      right: 18%;
+      height: 2px;
+      opacity: 0.65;
+      background: var(--gm-sparkle-gradient);
+      border-radius: 9999px;
+    }
+
+    &__brand-col {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+
+      @media screen and (min-width: 880px) {
+        align-items: flex-start;
+        padding-right: 8px;
+      }
+    }
+
+    &__form-col {
+      display: flex;
+      flex-direction: column;
+      align-items: stretch;
+      width: 100%;
+
+      @media screen and (min-width: 880px) {
+        padding-left: 36px;
+        border-left: 1px solid var(--gm-outline-variant);
+      }
+    }
+
+    .nui-auth-logo-badge {
+      width: 56px;
+      height: 56px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: var(--gm-surface-container-low, #F8FAFD);
+      border: 1px solid var(--gm-outline-variant);
+      border-radius: 16px;
+      margin-bottom: 16px;
+      box-shadow: var(--gm-elevation-1);
+      transition: transform var(--gm-duration-fast) ease, box-shadow var(--gm-duration-fast) ease;
+
+      :is(body.dark-theme, html[data-resolved-theme="dark"]) & {
+        background: var(--gm-surface-container-high, #282A2C);
+      }
+
+      &:hover {
+        transform: translateY(-2px) scale(1.03);
+        box-shadow: var(--gm-elevation-2);
+      }
+    }
+
+    .nui-auth-logo-img {
+      object-fit: contain;
+      display: block;
+    }
+
+    .nui-auth-kicker {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      border-radius: var(--gm-radius-pill);
+      background: var(--gm-primary-container);
+      color: var(--gm-on-primary-container);
+      font-size: 0.68rem;
+      font-weight: 600;
+      letter-spacing: 0.08em;
+      padding: 4px 12px;
+      margin-bottom: 14px;
+
+      &__dot {
+        width: 6px;
+        height: 6px;
+        border-radius: 50%;
+        background: var(--gm-primary);
+      }
+    }
+
+    .nui-auth-title {
+      font-size: 1.75rem;
+      font-weight: 700;
+      color: var(--gm-on-surface);
+      margin: 0 0 10px 0;
+      letter-spacing: -0.025em;
+      line-height: 1.25;
+    }
+
+    .nui-auth-subtitle {
+      font-size: 0.9rem;
+      color: var(--gm-on-surface-variant);
+      line-height: 1.6;
+
+      .nui-auth-link,
+      .nui-auth-sso-toggle {
+        background: none;
+        border: none;
+        padding: 0;
+        font: inherit;
+        cursor: pointer;
+        color: var(--gm-primary);
+        text-decoration: underline;
+        text-underline-offset: 3px;
+        font-weight: 600;
+
+        &:hover {
+          color: var(--gm-primary-hover);
+        }
+      }
+    }
+
+    .nui-auth-highlights {
+      display: none;
+      list-style: none;
+      margin: 24px 0 0;
+      padding: 18px 0 0;
+      border-top: 1px solid var(--gm-outline-variant);
+      width: 100%;
+      flex-direction: column;
+      gap: 10px;
+
+      @media screen and (min-width: 880px) {
+        display: flex;
+      }
+
+      li {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        font-size: 0.84rem;
+        color: var(--gm-on-surface-variant);
+        line-height: 1.45;
+      }
+
+      &__icon {
+        width: 24px;
+        height: 24px;
+        border-radius: 9999px;
+        background: var(--gm-surface-container);
+        color: var(--gm-primary);
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        flex-shrink: 0;
+      }
+    }
+
+    .nui-auth-error-banner {
+      background: var(--gm-danger-container);
+      border: 1px solid color-mix(in oklab, var(--gm-danger) 28%, transparent);
+      color: var(--gm-on-danger-container);
+      border-radius: var(--gm-radius-md);
+      font-size: 0.84rem;
+      font-weight: 500;
+      padding: 10px 14px;
+      margin-bottom: 16px;
+      text-align: left;
+      line-height: 1.5;
+    }
+
+    .nui-auth-form {
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+      width: 100%;
+
+      .nui-auth-input-wrap {
+        display: flex;
+        flex-direction: column;
+        gap: 7px;
+        text-align: left;
+
+        .nui-auth-label-row {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 8px;
+        }
+
+        .nui-auth-field-label {
+          font-size: 0.82rem;
+          font-weight: 600;
+          color: var(--gm-on-surface-variant);
+        }
+
+        .nui-auth-mode-switch-btn {
+          background: none;
+          border: none;
+          padding: 0;
+          cursor: pointer;
+          color: var(--gm-primary);
+          font-size: 0.78rem;
+          font-weight: 600;
+
+          &:hover {
+            color: var(--gm-primary-hover);
+          }
+        }
+
+        .nui-auth-password-field {
+          position: relative;
+          display: flex;
+          align-items: center;
+          width: 100%;
+        }
+
+        .nui-auth-input {
+          width: 100%;
+          outline: none;
+          background: var(--gm-surface-container-low);
+          border: 1px solid var(--gm-outline);
+          border-radius: 14px;
+          padding: 12px 15px;
+          font-size: 0.94rem;
+          font-family: inherit;
+          color: var(--gm-on-surface);
+          transition:
+            border-color var(--gm-duration-fast) var(--gm-motion-emphasized),
+            box-shadow var(--gm-duration-fast) var(--gm-motion-emphasized),
+            background-color var(--gm-duration-fast) var(--gm-motion-emphasized);
+
+          &--with-toggle {
+            padding-right: 64px;
+          }
+
+          &::placeholder {
+            color: var(--gm-on-surface-muted);
+          }
+
+          &:focus {
+            background: var(--gm-surface-canvas);
+            border-color: var(--gm-primary);
+            box-shadow: 0 0 0 3px color-mix(in oklab, var(--gm-primary) 18%, transparent);
+          }
+        }
+
+        .nui-auth-password-toggle {
+          position: absolute;
+          right: 10px;
+          cursor: pointer;
+          background: var(--gm-surface-container);
+          border: 1px solid var(--gm-outline-variant);
+          border-radius: var(--gm-radius-pill);
+          color: var(--gm-on-surface-variant);
+          font-size: 0.74rem;
+          font-weight: 600;
+          padding: 4px 10px;
+
+          &:hover {
+            background: var(--gm-surface-container-high);
+            color: var(--gm-on-surface);
+          }
+        }
+      }
+
+      .nui-auth-btn-primary {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 8px;
+        width: 100%;
+        cursor: pointer;
+        border-radius: var(--gm-radius-pill);
+        background: var(--gm-primary);
+        border: 1px solid transparent;
+        color: var(--gm-on-primary);
+        padding: 13px 20px;
+        font-size: 0.94rem;
+        font-weight: 600;
+        font-family: inherit;
+        box-shadow: var(--gm-elevation-1);
+        transition:
+          background-color var(--gm-duration-fast) var(--gm-motion-emphasized),
+          transform var(--gm-duration-fast) var(--gm-motion-emphasized),
+          box-shadow var(--gm-duration-fast) var(--gm-motion-emphasized);
+
+        &:hover:not(:disabled) {
+          background: var(--gm-primary-hover);
+          transform: translateY(-1px);
+          box-shadow: var(--gm-elevation-2);
+        }
+
+        &:disabled {
+          opacity: 0.65;
+          cursor: not-allowed;
+        }
+
+        &:focus-visible {
+          outline: 2px solid var(--gm-primary);
+          outline-offset: 2px;
+        }
+      }
+    }
+
+    .nui-auth-divider {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      margin: 18px 0 16px;
+      color: var(--gm-on-surface-muted);
+      font-size: 0.78rem;
+
+      &::before,
+      &::after {
+        content: '';
+        flex: 1;
+        height: 1px;
+        background: var(--gm-outline-variant);
+      }
+    }
+
+    .nui-auth-sso-group {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+
+      .nui-auth-sso-btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 10px;
+        width: 100%;
+        cursor: pointer;
+        border-radius: var(--gm-radius-pill);
+        background: var(--gm-surface-container-low);
+        border: 1px solid var(--gm-outline);
+        padding: 12px 18px;
+        font-family: inherit;
+        transition: background-color var(--gm-duration-fast) ease, transform var(--gm-duration-fast) ease;
+
+        &:hover:not(:disabled) {
+          background: var(--gm-surface-container-high);
+          transform: translateY(-1px);
+        }
+
+        &:disabled {
+          opacity: 0.65;
+          cursor: not-allowed;
+        }
+
+        &:focus-visible {
+          outline: 2px solid var(--gm-primary);
+          outline-offset: 2px;
+        }
+
+        .sso-icon {
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+        }
+
+        .sso-label {
+          color: var(--gm-on-surface);
+          font-size: 0.9rem;
+          font-weight: 600;
+        }
+      }
+    }
+
+    .nui-auth-legal-footer {
+      margin-top: 20px;
+      color: var(--gm-on-surface-muted);
+      font-size: 0.74rem;
+      line-height: 1.55;
+
+      p {
+        margin: 0 0 6px;
+
+        &:last-child {
+          margin-bottom: 0;
+        }
+      }
+
+      @media screen and (min-width: 880px) {
+        text-align: left;
+      }
+
+      a {
+        color: var(--gm-on-surface-variant);
+        text-decoration: underline;
+        text-underline-offset: 2px;
+
+        &:hover {
+          color: var(--gm-primary);
+        }
+      }
+    }
+  }
+}
+
+// ==============================================================================
+// SSOPopup（安全引導視窗 — 雙主題 28px 卡片）
+// ==============================================================================
+.nui-sso-guide-window {
+  min-height: 100vh;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px 16px;
+  background: var(--gm-surface-shell, #F0F4F9);
+  color: var(--gm-on-surface, #1F1F1F);
+
+  :is(body.dark-theme, html[data-resolved-theme="dark"]) & {
+    background: var(--gm-surface-canvas, #131314);
+  }
+}
+
+.nui-sso-guide-card {
+  width: min(440px, 100%);
+  padding: 28px;
+  border-radius: var(--gm-radius-dialog, 28px);
+  background: var(--gm-surface-elevated, #FFFFFF);
+  border: 1px solid var(--gm-outline-variant);
+  box-shadow: var(--gm-elevation-3);
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

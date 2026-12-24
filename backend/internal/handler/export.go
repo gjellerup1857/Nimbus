@@ -850,8 +850,13 @@ func (h *DocHandler) ExportFolder(w http.ResponseWriter, r *http.Request) {
 		return items[i].doc.ID < items[j].doc.ID
 	})
 
-	var buf bytes.Buffer
-	zw := zip.NewWriter(&buf)
+	// 所有權限檢查、目錄驗證與文件收集均已於上方完成，直接串流輸出 ZIP 至 HTTP 回應，杜絕大資料夾記憶體緩衝 OOM
+	safeZipName := sanitizeFilename(rootName, folderID) + ".zip"
+	w.Header().Set("Content-Type", "application/zip")
+	w.Header().Set("Content-Disposition", buildContentDisposition(safeZipName))
+	w.WriteHeader(http.StatusOK)
+
+	zw := zip.NewWriter(w)
 	usedFiles := make(map[string]bool)
 	type manifestEntry struct {
 		ID   string `json:"id"`
@@ -902,14 +907,5 @@ func (h *DocHandler) ExportFolder(w http.ResponseWriter, r *http.Request) {
 		}, "", "  ")
 		_, _ = mw.Write(manifestBytes)
 	}
-	if err := zw.Close(); err != nil {
-		http.Error(w, `{"error":"Failed to archive folder"}`, http.StatusInternalServerError)
-		return
-	}
-
-	safeZipName := sanitizeFilename(rootName, folderID) + ".zip"
-	w.Header().Set("Content-Type", "application/zip")
-	w.Header().Set("Content-Disposition", buildContentDisposition(safeZipName))
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(buf.Bytes())
+	_ = zw.Close()
 }

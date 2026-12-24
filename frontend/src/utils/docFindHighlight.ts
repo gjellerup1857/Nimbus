@@ -59,12 +59,37 @@ export function splitMarkdownIntoSearchSegments(raw: string): MarkdownSegment[] 
   return segments;
 }
 
+const COMBINING_DIACRITICS_RE = /[\u0300-\u036f]/g;
+const NON_ASCII_RE = /[^\x00-\x7f]/;
+const ESCAPE_REGEX_CHARS_RE = /[.*+?^${}()|[\]\\]/g;
+const HTML_TAG_STRIP_RE = /<[^>]+>/g;
+const HTML_NBSP_RE = /&nbsp;/g;
+const GLOBAL_REGEX_CACHE = new WeakMap<RegExp, RegExp>();
+
+function getReusableGlobalRegex(regex: RegExp): RegExp {
+  if (regex.global) return regex;
+  let cached = GLOBAL_REGEX_CACHE.get(regex);
+  if (!cached) {
+    cached = new RegExp(regex.source, `${regex.flags}g`);
+    GLOBAL_REGEX_CACHE.set(regex, cached);
+  }
+  return cached;
+}
+
 export function foldDiacriticsWithIndexMap(input: string): { folded: string; origIndexAt: number[] } {
+  if (!NON_ASCII_RE.test(input)) {
+    const origIndexAt = new Array<number>(input.length + 1);
+    for (let i = 0; i <= input.length; i++) {
+      origIndexAt[i] = i;
+    }
+    return { folded: input, origIndexAt };
+  }
+
   let folded = '';
   const origIndexAt: number[] = [];
   for (let i = 0; i < input.length; i++) {
     const ch = input[i];
-    const stripped = ch.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+    const stripped = ch.normalize('NFD').replace(COMBINING_DIACRITICS_RE, '');
     for (let j = 0; j < stripped.length; j++) {
       folded += stripped[j];
       origIndexAt.push(i);
@@ -84,17 +109,23 @@ export function findMatchesInSegment(
 
   const target = ignoreDiacritics ? foldDiacriticsWithIndexMap(segmentText) : null;
   const hay = target ? target.folded : segmentText;
-  const localRe = new RegExp(regex.source, regex.flags.includes('g') ? regex.flags : `${regex.flags}g`);
-  let m: RegExpExecArray | null;
-  while ((m = localRe.exec(hay)) !== null) {
-    if (m[0].length === 0) {
-      localRe.lastIndex += 1;
-      if (localRe.lastIndex > hay.length) break;
-      continue;
+  const localRe = getReusableGlobalRegex(regex);
+  const prevLastIndex = localRe.lastIndex;
+  localRe.lastIndex = 0;
+  try {
+    let m: RegExpExecArray | null;
+    while ((m = localRe.exec(hay)) !== null) {
+      if (m[0].length === 0) {
+        localRe.lastIndex += 1;
+        if (localRe.lastIndex > hay.length) break;
+        continue;
+      }
+      const start = target ? target.origIndexAt[m.index] : m.index;
+      const end = target ? target.origIndexAt[m.index + m[0].length] : m.index + m[0].length;
+      results.push({ start, end, matchedText: segmentText.slice(start, end) });
     }
-    const start = target ? target.origIndexAt[m.index] : m.index;
-    const end = target ? target.origIndexAt[m.index + m[0].length] : m.index + m[0].length;
-    results.push({ start, end, matchedText: segmentText.slice(start, end) });
+  } finally {
+    localRe.lastIndex = prevLastIndex;
   }
   return results;
 }
@@ -115,9 +146,9 @@ export function buildSearchRegex(
       return new RegExp(q, caseSensitive ? 'g' : 'gi');
     }
     const normalizedQuery = ignoreDiacritics
-      ? q.normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+      ? q.normalize('NFD').replace(COMBINING_DIACRITICS_RE, '')
       : q;
-    const escaped = normalizedQuery.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const escaped = normalizedQuery.replace(ESCAPE_REGEX_CHARS_RE, '\\$&');
     return new RegExp(escaped, caseSensitive ? 'g' : 'gi');
   } catch {
     return null;
@@ -127,8 +158,8 @@ export function buildSearchRegex(
 export function extractSearchableText(text?: string): string {
   if (!text) return '';
   const withoutHtml = text
-    .replace(/<[^>]+>/g, '')
-    .replace(/&nbsp;/g, ' ');
+    .replace(HTML_TAG_STRIP_RE, '')
+    .replace(HTML_NBSP_RE, ' ');
   return splitMarkdownIntoSearchSegments(withoutHtml)
     .filter((s) => s.searchable)
     .map((s) => s.text)

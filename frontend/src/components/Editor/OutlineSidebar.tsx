@@ -16,6 +16,7 @@ import {
 } from '../../state/docs';
 import { cleanCardTitle } from '../../utils/cardDocHelper';
 import { isSubDocCarrierBlock } from '../../utils/docFilter';
+import { formatFileSize } from '../../utils/formatters';
 import { copyTextWithFallback, isSafeMediaUrl, stripInlineMarkdown } from '../../utils/inlineMarkdown';
 import {
   splitMarkdownIntoSearchSegments,
@@ -117,9 +118,7 @@ function formatBytes(bytes?: string | number): string {
   if (!bytes) return '';
   const num = typeof bytes === 'string' ? parseInt(bytes, 10) : bytes;
   if (isNaN(num) || num <= 0) return typeof bytes === 'string' ? bytes : '';
-  if (num < 1024) return `${num} B`;
-  if (num < 1024 * 1024) return `${(num / 1024).toFixed(1)} KB`;
-  return `${(num / (1024 * 1024)).toFixed(1)} MB`;
+  return formatFileSize(num);
 }
 
 // ──────────────────────────────────────────

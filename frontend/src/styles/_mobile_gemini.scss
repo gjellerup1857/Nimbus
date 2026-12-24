@@ -718,10 +718,7 @@
 // ------------------------------------------------------------------------------
 // 深色模式明確覆蓋（確保壓過既有 main.scss 的 html.dark-theme / html[data-theme='dark'] 硬色）
 // ------------------------------------------------------------------------------
-html[data-resolved-theme="dark"],
-html[data-theme="dark"],
-html.dark-theme,
-body.dark-theme {
+:is(html.dark-theme, body.dark-theme, html[data-resolved-theme="dark"]) {
   .nraft-notification-popover,
   .nraft-reminder-banner {
     background: var(--gm-surface-elevated);
@@ -897,12 +894,14 @@ body.dark-theme {
 // 3. MobileFloatingDock（同心圓角雙膠囊磨砂玻璃＋統一 --gm-primary-container 選中態＋主色 + FAB）
 // 使用完整選擇器權重確保在淺色與深色皆覆寫舊 _rwd_explorer.scss 樣式
 // ------------------------------------------------------------------------------
-.nui-mobile-floating-dock-container,
-html:not([data-theme="dark"]) body:not(.dark-theme) .nui-mobile-floating-dock-container,
-html[data-theme="dark"] body .nui-mobile-floating-dock-container,
-html[data-resolved-theme="dark"] body .nui-mobile-floating-dock-container,
-body.light-theme .nui-mobile-floating-dock-container,
-body.dark-theme .nui-mobile-floating-dock-container {
+:is(
+  .nui-mobile-floating-dock-container,
+  html:not([data-theme="dark"]) body:not(.dark-theme) .nui-mobile-floating-dock-container,
+  html[data-theme="dark"] body .nui-mobile-floating-dock-container,
+  html[data-resolved-theme="dark"] body .nui-mobile-floating-dock-container,
+  body.light-theme .nui-mobile-floating-dock-container,
+  body.dark-theme .nui-mobile-floating-dock-container
+) {
   gap: 10px;
   padding-inline: max(12px, env(safe-area-inset-left, 0px)) max(12px, env(safe-area-inset-right, 0px));
   transition: transform var(--gm-duration-medium, 260ms) var(--gm-motion-emphasized),
@@ -1648,25 +1647,18 @@ body.dark-theme .nui-mobile-floating-dock-container {
 }
 
 // 確保深色主題下 MobileHomeView 卡片與 hover 不受舊 _rwd_explorer.scss 干擾
-html[data-resolved-theme="dark"],
-html[data-theme="dark"],
-html.dark-theme,
-body.dark-theme {
+:is(html.dark-theme, body.dark-theme, html[data-resolved-theme="dark"]) {
   .nui-mobile-home-container {
     background: var(--gm-surface-shell);
 
-    .nui-mobile-nav-group .nui-mobile-nav-item:hover,
-    .nui-mobile-nav-group .nui-mobile-nav-item:active,
-    .nui-mobile-section .nui-mobile-starred-list .nui-mobile-list-item:hover,
-    .nui-mobile-section .nui-mobile-starred-list .nui-mobile-list-item:active,
-    .nui-mobile-section .nui-mobile-folder-list .nui-mobile-folder-item:hover,
-    .nui-mobile-section .nui-mobile-folder-list .nui-mobile-folder-item:active,
-    .nui-mobile-section .nui-mobile-plugins-list .nui-mobile-plugin-item:not(.is-active):hover,
-    .nui-mobile-section .nui-mobile-plugins-list .nui-mobile-plugin-item:not(.is-active):active,
-    .nui-mobile-section .nui-mobile-tags-list .nui-mobile-tag-item:not(.is-active):hover,
-    .nui-mobile-section .nui-mobile-tags-list .nui-mobile-tag-item:not(.is-active):active,
-    .nui-mobile-section .nui-mobile-empty-hint--clickable:hover,
-    .nui-mobile-section .nui-mobile-empty-hint--clickable:active {
+    :is(
+      .nui-mobile-nav-group .nui-mobile-nav-item,
+      .nui-mobile-section .nui-mobile-starred-list .nui-mobile-list-item,
+      .nui-mobile-section .nui-mobile-folder-list .nui-mobile-folder-item,
+      .nui-mobile-section .nui-mobile-plugins-list .nui-mobile-plugin-item:not(.is-active),
+      .nui-mobile-section .nui-mobile-tags-list .nui-mobile-tag-item:not(.is-active),
+      .nui-mobile-section .nui-mobile-empty-hint--clickable
+    ):is(:hover, :active) {
       background: var(--gm-surface-container-high);
     }
 

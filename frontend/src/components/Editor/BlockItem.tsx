@@ -15,7 +15,12 @@ import { currentWorkspaceId, token } from '../../state/auth';
 import { currentDocRole } from '../../state/docs';
 import { getAllCatalogPlugins, installedPlugins, isPluginActive } from '../../state/plugins';
 import { ApiService } from '../../services/api';
-import { isSafeMediaUrl, renderInlineMarkdown, serializeDomToMarkdown } from '../../utils/inlineMarkdown';
+import {
+  isSafeMediaUrl,
+  renderInlineMarkdown,
+  sanitizeCssColorValue,
+  serializeDomToMarkdown,
+} from '../../utils/inlineMarkdown';
 import { processEditorImageFile } from '../../utils/aiImageHelper';
 import { CloseIcon, DownloadIcon, SparklesIcon } from '../Common/LineIcons';
 
@@ -909,8 +914,9 @@ function BlockItemImpl({
     .filter(Boolean)
     .join(' ');
 
+  const safeBlockColor = sanitizeCssColorValue(color);
   const blockItemStyle: any = {
-    ...(color ? { color } : {}),
+    ...(safeBlockColor ? { color: safeBlockColor, '--nraft-block-text-color': safeBlockColor } : {}),
     ...(bgColor ? { backgroundColor: bgColor } : {}),
     ...(align ? { textAlign: align } : {}),
     ...(indent > 0 ? { paddingLeft: `${indent * 24}px` } : {}),

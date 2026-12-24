@@ -364,8 +364,15 @@ func (h *AIHandler) ExecuteStructuredJSON(ctx context.Context, r *http.Request, 
 	}
 
 	activeModel := strings.TrimSpace(cfg.Model)
+	isOpenRouterFree := cfg.Provider == "openrouter" && isOpenRouterFreeModel(activeModel)
 	fallbackModel := fallbackTextModelForProvider(cfg.Provider)
-	if isNonTextGenerationModel(activeModel, "", nil) {
+	if isOpenRouterFree {
+		fallbackModel = "openrouter/free"
+		if isUnsupportedOpenRouterChatModel(activeModel, "", nil, "", nil) {
+			log.Printf("[AI Structured] 偵測到不支援對話的 OpenRouter 免費模型 %q，自動回退至 %q", activeModel, fallbackModel)
+			activeModel = fallbackModel
+		}
+	} else if isNonTextGenerationModel(activeModel, "", nil) {
 		log.Printf("[AI Structured] 偵測到非文字模型 %q，自動回退至 %q (provider=%s)", activeModel, fallbackModel, cfg.Provider)
 		activeModel = fallbackModel
 	}
@@ -467,6 +474,27 @@ func (h *AIHandler) ExecuteStructuredJSON(ctx context.Context, r *http.Request, 
 		errMsg := extractUpstreamErrorMessage(statusCode, body)
 		lowerErr := strings.ToLower(errMsg)
 
+		// OpenRouter 免費模型遇到限流、上游異常、toolcall 限制或模態不相容時，優先回退至免費路由器 openrouter/free 而非付費模型
+		if isOpenRouterFree &&
+			!modelRetried &&
+			!strings.EqualFold(activeModel, fallbackModel) &&
+			!isFatalOpenRouterError(statusCode, errMsg) {
+			shouldFallbackFree := statusCode == http.StatusTooManyRequests ||
+				statusCode == http.StatusBadGateway ||
+				statusCode == http.StatusServiceUnavailable ||
+				statusCode == http.StatusGatewayTimeout ||
+				statusCode == http.StatusNotFound ||
+				((statusCode == http.StatusBadRequest || statusCode == http.StatusUnprocessableEntity) &&
+					(isUpstreamModalityMismatchError(lowerErr) || isOpenRouterToolOnlyError(lowerErr) || strings.Contains(lowerErr, "provider returned error")))
+			if shouldFallbackFree {
+				log.Printf("[AI Structured] OpenRouter 免費模型 %q 暫不可用 (HTTP %d: %s)，自動回退至 %q 重試", activeModel, statusCode, errMsg, fallbackModel)
+				activeModel = fallbackModel
+				modelRetried = true
+				modeIdx = 0
+				continue
+			}
+		}
+
 		// 若上游明確因非文字模態（例如音訊／生圖模型要求 modalities）回絕，且尚未回退，自動切換至安全文字模型重試
 		if (statusCode == http.StatusBadRequest || statusCode == http.StatusUnprocessableEntity) &&
 			!modelRetried &&
@@ -485,6 +513,18 @@ func (h *AIHandler) ExecuteStructuredJSON(ctx context.Context, r *http.Request, 
 			isUpstreamResponseFormatUnsupported(lowerErr) {
 			log.Printf("[AI Structured] 模型 %q 不支援 response_format=%s (%s)，降級至 %s 重試", activeModel, formatModes[modeIdx], errMsg, formatModes[modeIdx+1])
 			modeIdx++
+			continue
+		}
+
+		// 若 OpenRouter 免費模型已降級完 response_format 仍回傳 400/422，最後再嘗試回退至 openrouter/free
+		if isOpenRouterFree &&
+			!modelRetried &&
+			!strings.EqualFold(activeModel, fallbackModel) &&
+			(statusCode == http.StatusBadRequest || statusCode == http.StatusUnprocessableEntity) {
+			log.Printf("[AI Structured] OpenRouter 免費模型 %q 結構化請求失敗 (HTTP %d: %s)，回退至 %q 重試", activeModel, statusCode, errMsg, fallbackModel)
+			activeModel = fallbackModel
+			modelRetried = true
+			modeIdx = 0
 			continue
 		}
 

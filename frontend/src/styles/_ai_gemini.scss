@@ -493,6 +493,47 @@
     }
   }
 
+  .nraft-ai-model-popover__filters {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .nraft-ai-model-popover__filter-chip {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    height: 24px;
+    padding: 0 10px;
+    border-radius: var(--gm-radius-pill, 9999px);
+    border: 1px solid var(--gm-outline-variant);
+    background: var(--gm-surface-container-low);
+    color: var(--gm-on-surface-variant);
+    font-size: 0.72rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition:
+      background-color var(--gm-duration-fast, 150ms) var(--gm-motion-emphasized),
+      color var(--gm-duration-fast, 150ms) var(--gm-motion-emphasized),
+      border-color var(--gm-duration-fast, 150ms) var(--gm-motion-emphasized);
+
+    &:hover {
+      background: var(--gm-surface-container-high);
+      color: var(--gm-on-surface);
+    }
+
+    &:focus-visible {
+      outline: 2px solid var(--gm-primary);
+      outline-offset: 2px;
+    }
+
+    &.is-active {
+      background: var(--gm-primary-container);
+      border-color: color-mix(in oklab, var(--gm-primary) 35%, transparent);
+      color: var(--gm-on-primary-container);
+    }
+  }
+
   .nraft-ai-model-popover__search-row {
     display: flex;
     gap: 6px;
@@ -568,15 +609,65 @@
       .opt-id {
         color: var(--gm-on-primary-container);
       }
+
+      .opt-tag--recommended {
+        background: color-mix(in oklab, var(--gm-on-primary-container) 12%, transparent);
+        color: var(--gm-on-primary-container);
+      }
+    }
+
+    .opt-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      min-width: 0;
     }
 
     .opt-name {
+      flex: 1 1 auto;
+      min-width: 0;
       font-size: 0.78rem;
       font-weight: 600;
       color: var(--gm-on-surface);
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
+    }
+
+    .opt-badges {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      flex-shrink: 0;
+    }
+
+    .opt-tag {
+      display: inline-flex;
+      align-items: center;
+      height: 18px;
+      padding: 0 6px;
+      border-radius: var(--gm-radius-pill, 9999px);
+      font-size: 0.64rem;
+      font-weight: 700;
+      line-height: 1;
+      white-space: nowrap;
+
+      &--free {
+        background: var(--gm-success-container);
+        color: var(--gm-on-success-container);
+      }
+
+      &--recommended {
+        background: var(--gm-primary-container);
+        color: var(--gm-on-primary-container);
+      }
+
+      &--ctx {
+        background: var(--gm-surface-container);
+        color: var(--gm-on-surface-variant);
+        font-weight: 600;
+      }
     }
 
     .opt-id {
@@ -691,7 +782,51 @@
       .md-p {
         color: var(--gm-on-danger-container);
       }
+
+      .nraft-ai-assistant__tool-btn:not(.nraft-ai-assistant__tool-btn--primary):not(.nraft-ai-assistant__tool-btn--todo) {
+        color: var(--gm-on-danger-container);
+        border-color: color-mix(in oklab, var(--gm-on-danger-container) 24%, transparent);
+
+        &:hover {
+          background: color-mix(in oklab, var(--gm-on-danger-container) 12%, transparent);
+          color: var(--gm-on-danger-container);
+        }
+      }
     }
+  }
+
+  &__fallback-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    align-self: flex-start;
+    max-width: 100%;
+    padding: 4px 10px;
+    border-radius: var(--gm-radius-pill, 9999px);
+    background: var(--gm-warning-container);
+    color: var(--gm-on-warning-container);
+    border: 1px solid color-mix(in oklab, var(--gm-warning) 28%, transparent);
+    font-size: 0.72rem;
+    font-weight: 500;
+    line-height: 1.4;
+  }
+
+  &__error-guidance {
+    padding: 7px 10px;
+    border-radius: var(--gm-radius-sm, 8px);
+    background: color-mix(in oklab, var(--gm-surface-canvas) 48%, transparent);
+    border: 1px solid color-mix(in oklab, var(--gm-danger) 20%, transparent);
+    color: var(--gm-on-danger-container);
+    font-size: 0.77rem;
+    line-height: 1.5;
+  }
+
+  &__error-actions {
+    gap: 6px;
+  }
+
+  &__error-link {
+    text-decoration: none;
   }
 
   &__user-text {
@@ -2061,9 +2196,7 @@
 // ------------------------------------------------------------------------------
 // 10. 深色主題高特異度保護（覆寫舊 main.scss 深色規則，100% 消費 --gm-* Token）
 // ------------------------------------------------------------------------------
-body.dark-theme,
-html.dark-theme body,
-html[data-resolved-theme="dark"] body {
+:is(html.dark-theme body, body.dark-theme, html[data-resolved-theme="dark"] body) {
   .nraft-ai-assistant {
     background: var(--gm-surface-canvas) !important;
     color: var(--gm-on-surface) !important;
@@ -2187,6 +2320,17 @@ html[data-resolved-theme="dark"] body {
 
       .md-p {
         color: var(--gm-on-danger-container) !important;
+      }
+
+      .nraft-ai-assistant__tool-btn:not(.nraft-ai-assistant__tool-btn--primary):not(.nraft-ai-assistant__tool-btn--todo) {
+        background: color-mix(in oklab, var(--gm-on-danger-container) 10%, transparent) !important;
+        border-color: color-mix(in oklab, var(--gm-on-danger-container) 34%, transparent) !important;
+        color: var(--gm-on-danger-container) !important;
+
+        &:hover {
+          background: color-mix(in oklab, var(--gm-on-danger-container) 18%, transparent) !important;
+          color: var(--gm-on-danger-container) !important;
+        }
       }
     }
 

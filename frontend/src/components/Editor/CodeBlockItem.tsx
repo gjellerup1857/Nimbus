@@ -104,33 +104,68 @@ const KEYWORD_SETS: Record<string, Set<string>> = {
   ]),
 };
 
-// Single-pass 語法高亮 Tokenizer：單次掃描原始碼並逐段安全轉義，杜絕多重正則拆毀已生成的 <span class="...">
-export function highlightCode(code: string, lang: string): string {
-  if (!code) return '';
+const MAX_HIGHLIGHT_CODE_CHARS = 50_000;
+const LANG_TOKEN_REGEX_CACHE = new Map<string, RegExp>();
 
+function getLanguageTokenRegex(lang: string): RegExp {
   const isPython = lang === 'python';
   const isBash = lang === 'bash';
   const isHtml = lang === 'html';
   const isSql = lang === 'sql';
+  const cacheKey = isPython || isBash ? 'hash' : isHtml ? 'html' : isSql ? 'sql' : 'cstyle';
 
-  const commentPattern =
-    isPython || isBash
-      ? '#[^\\n]*'
-      : isHtml
-        ? '<!--[\\s\\S]*?-->'
-        : isSql
-          ? '--[^\\n]*|\\/\\*[\\s\\S]*?\\*\\/'
-          : '\\/\\*[\\s\\S]*?\\*\\/|\\/\\/[^\\n]*';
+  let cached = LANG_TOKEN_REGEX_CACHE.get(cacheKey);
+  if (!cached) {
+    const commentPattern =
+      cacheKey === 'hash'
+        ? '#[^\\n]*'
+        : cacheKey === 'html'
+          ? '<!--[\\s\\S]*?-->'
+          : cacheKey === 'sql'
+            ? '--[^\\n]*|\\/\\*[\\s\\S]*?\\*\\/'
+            : '\\/\\*[\\s\\S]*?\\*\\/|\\/\\/[^\\n]*';
 
-  const stringPattern = '"(?:\\\\[\\s\\S]|[^"\\\\])*"|\'(?:\\\\[\\s\\S]|[^\'\\\\])*\'|`(?:\\\\[\\s\\S]|[^`\\\\])*`';
-  const numberPattern = '\\b\\d+(?:\\.\\d+)?\\b';
-  const sqlMultiWordPattern = isSql ? '|\\b(?:GROUP\\s+BY|ORDER\\s+BY|PRIMARY\\s+KEY)\\b' : '';
-  const identPattern = '\\b[a-zA-Z_$][a-zA-Z0-9_$]*\\b';
+    const stringPattern = '"(?:\\\\[\\s\\S]|[^"\\\\])*"|\'(?:\\\\[\\s\\S]|[^\'\\\\])*\'|`(?:\\\\[\\s\\S]|[^`\\\\])*`';
+    const numberPattern = '\\b\\d+(?:\\.\\d+)?\\b';
+    const sqlMultiWordPattern = cacheKey === 'sql' ? '|\\b(?:GROUP\\s+BY|ORDER\\s+BY|PRIMARY\\s+KEY)\\b' : '';
+    const identPattern = '\\b[a-zA-Z_$][a-zA-Z0-9_$]*\\b';
 
-  const tokenRegex = new RegExp(
-    `(${commentPattern})|(${stringPattern})|(${numberPattern})|(${identPattern}${sqlMultiWordPattern})`,
-    isSql ? 'gi' : 'g'
-  );
+    cached = new RegExp(
+      `(${commentPattern})|(${stringPattern})|(${numberPattern})|(${identPattern}${sqlMultiWordPattern})`,
+      cacheKey === 'sql' ? 'gi' : 'g'
+    );
+    LANG_TOKEN_REGEX_CACHE.set(cacheKey, cached);
+  }
+  cached.lastIndex = 0;
+  return cached;
+}
+
+function isFollowedByOpenParen(code: string, startIdx: number): boolean {
+  let pos = startIdx;
+  while (pos < code.length) {
+    const ch = code.charCodeAt(pos);
+    // space, tab, LF, CR, VT, FF
+    if (ch === 32 || ch === 9 || ch === 10 || ch === 13 || ch === 11 || ch === 12) {
+      pos++;
+      continue;
+    }
+    return ch === 40; // '('
+  }
+  return false;
+}
+
+// Single-pass 語法高亮 Tokenizer：單次掃描原始碼並逐段安全轉義，杜絕多重正則拆毀已生成的 <span class="...">
+export function highlightCode(code: string, lang: string): string {
+  if (!code) return '';
+  if (code.length > MAX_HIGHLIGHT_CODE_CHARS) {
+    return escapeHtml(code);
+  }
+
+  const isPython = lang === 'python';
+  const isHtml = lang === 'html';
+  const isSql = lang === 'sql';
+
+  const tokenRegex = getLanguageTokenRegex(lang);
 
   const keywordSet = isSql
     ? KEYWORD_SETS.sql
@@ -167,7 +202,7 @@ export function highlightCode(code: string, lang: string): string {
         isSql && (normalizedIdent === 'GROUP BY' || normalizedIdent === 'ORDER BY' || normalizedIdent === 'PRIMARY KEY');
       if (isMultiSqlKw || (keywordSet && keywordSet.has(normalizedIdent))) {
         out += `<span class="tok-keyword">${escapedTok}</span>`;
-      } else if (!isHtml && /^\s*\(/.test(code.slice(match.index + full.length))) {
+      } else if (!isHtml && isFollowedByOpenParen(code, match.index + full.length)) {
         out += `<span class="tok-function">${escapedTok}</span>`;
       } else {
         out += escapedTok;

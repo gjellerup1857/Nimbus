@@ -1,6 +1,24 @@
 import { h } from 'preact';
 import { useEffect, useMemo, useRef, useState, useCallback } from 'preact/hooks';
-import * as d3 from 'd3';
+import {
+  select,
+  zoom as d3Zoom,
+  zoomIdentity,
+  forceSimulation,
+  forceLink,
+  forceManyBody,
+  forceCenter,
+  forceX,
+  forceY,
+  forceCollide,
+  drag as d3Drag,
+  pointer as d3Pointer,
+  transition as d3Transition,
+  type ZoomBehavior,
+} from 'd3';
+
+// 確保 d3-transition 註冊於 Selection.prototype，避免具名匯入樹搖時移除 .transition()
+void d3Transition;
 import { GraphData, GraphNode, Folder } from '../../types';
 import { GraphIcon, ChevronDownIcon, MaximizeIcon } from '../Common/LineIcons';
 
@@ -56,7 +74,7 @@ export function KnowledgeGraph({ data, folders, currentDocId, onNodeClick }: Kno
   const tooltipMetaRef = useRef<HTMLDivElement | null>(null);
   const tooltipBodyRef = useRef<HTMLSpanElement | null>(null);
 
-  const zoomBehaviorRef = useRef<d3.ZoomBehavior<SVGSVGElement, unknown> | null>(null);
+  const zoomBehaviorRef = useRef<ZoomBehavior<SVGSVGElement, unknown> | null>(null);
   const fitViewRef = useRef<((animate?: boolean) => void) | null>(null);
   const onNodeClickRef = useRef(onNodeClick);
   onNodeClickRef.current = onNodeClick;
@@ -206,7 +224,7 @@ export function KnowledgeGraph({ data, folders, currentDocId, onNodeClick }: Kno
       const nextH = Math.max(260, rawH || 640);
       viewportRef.current = { width: nextW, height: nextH };
       if (svgRef.current) {
-        const svgSel = d3.select(svgRef.current);
+        const svgSel = select(svgRef.current);
         svgSel.attr('viewBox', `0 0 ${nextW} ${nextH}`);
       }
       if (rawW > 0 && rawH > 0) {
@@ -251,7 +269,7 @@ export function KnowledgeGraph({ data, folders, currentDocId, onNodeClick }: Kno
     const width = viewportRef.current.width;
     const height = viewportRef.current.height;
 
-    const svgSelection = d3.select(svgRef.current);
+    const svgSelection = select(svgRef.current);
     svgSelection.selectAll('*').remove();
     svgSelection.attr('viewBox', `0 0 ${width} ${height}`);
 
@@ -309,8 +327,7 @@ export function KnowledgeGraph({ data, folders, currentDocId, onNodeClick }: Kno
     const g = svgSelection.append('g').attr('class', 'nraft-graph-viewport');
 
     // Zoom 平移縮放
-    const zoom = d3
-      .zoom<SVGSVGElement, unknown>()
+    const zoom = d3Zoom<SVGSVGElement, unknown>()
       .scaleExtent([0.25, 4])
       .on('zoom', (event) => {
         if (event.sourceEvent) {
@@ -324,16 +341,15 @@ export function KnowledgeGraph({ data, folders, currentDocId, onNodeClick }: Kno
     svgSelection.call(zoom);
 
     // 力導向模擬配置（含柔和向心引力與隨節點半徑調整的防重疊碰撞半徑）
-    const simulation = d3
-      .forceSimulation(filteredNodes as any)
-      .force('link', d3.forceLink(validLinks).id((d: any) => d.id).distance(142))
-      .force('charge', d3.forceManyBody().strength(-340))
-      .force('center', d3.forceCenter(width / 2, height / 2))
-      .force('x', d3.forceX(width / 2).strength(0.055))
-      .force('y', d3.forceY(height / 2).strength(0.055))
+    const simulation = forceSimulation(filteredNodes as any)
+      .force('link', forceLink(validLinks).id((d: any) => d.id).distance(142))
+      .force('charge', forceManyBody().strength(-340))
+      .force('center', forceCenter(width / 2, height / 2))
+      .force('x', forceX(width / 2).strength(0.055))
+      .force('y', forceY(height / 2).strength(0.055))
       .force(
         'collide',
-        d3.forceCollide<any>().radius((d) => getNodeRadius(d.id) + 38)
+        forceCollide<any>().radius((d) => getNodeRadius(d.id) + 38)
       );
 
     // 箭頭 marker（常態與 Hover 1-hop 聚焦高亮各一組，使用實例獨立 ID 避免 DOM 衝突）
@@ -444,12 +460,12 @@ export function KnowledgeGraph({ data, folders, currentDocId, onNodeClick }: Kno
         hoveredId = d.id;
         applyFocusState(d.id);
         if (!canvasRef.current) return;
-        const [x, y] = d3.pointer(event, canvasRef.current);
+        const [x, y] = d3Pointer(event, canvasRef.current);
         showTooltip(d, x, y, getPaletteForNode(d), degreeMap.get(d.id) || 0);
       })
       .on('mousemove', (event, d: any) => {
         if (isDragging || hoveredId !== d.id || !canvasRef.current) return;
-        const [x, y] = d3.pointer(event, canvasRef.current);
+        const [x, y] = d3Pointer(event, canvasRef.current);
         showTooltip(d, x, y, getPaletteForNode(d), degreeMap.get(d.id) || 0);
       })
       .on('mouseleave', () => {
@@ -460,8 +476,7 @@ export function KnowledgeGraph({ data, folders, currentDocId, onNodeClick }: Kno
         hideTooltip();
       })
       .call(
-        d3
-          .drag<any, any>()
+        d3Drag<any, any>()
           .on('start', (event, d) => {
             isDragging = true;
             hideTooltip();
@@ -579,7 +594,7 @@ export function KnowledgeGraph({ data, folders, currentDocId, onNodeClick }: Kno
       const safeCenterY = rawAvailH > 0 ? topPad + rawAvailH / 2 : curH / 2;
       const tx = curW / 2 - midX * scale;
       const ty = safeCenterY - midY * scale;
-      const targetTransform = d3.zoomIdentity.translate(tx, ty).scale(scale);
+      const targetTransform = zoomIdentity.translate(tx, ty).scale(scale);
 
       if (hasFittedRealSizeRef.current) {
         lastFitWidthRef.current = curW;
@@ -618,7 +633,7 @@ export function KnowledgeGraph({ data, folders, currentDocId, onNodeClick }: Kno
   const handleZoomBy = useCallback((factor: number) => {
     if (!svgRef.current || !zoomBehaviorRef.current) return;
     userInteractedRef.current = true;
-    d3.select(svgRef.current).transition().duration(180).call(zoomBehaviorRef.current.scaleBy as any, factor);
+    select(svgRef.current).transition().duration(180).call(zoomBehaviorRef.current.scaleBy as any, factor);
   }, []);
 
   const handleFitView = useCallback(() => {

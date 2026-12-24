@@ -109,6 +109,37 @@ export function normalizeCssColorToHex(rawColor?: string | null): string | null 
   return null;
 }
 
+const UNSAFE_CSS_COLOR_CHARS_RE = /[;{}<>'"\\`\r\n]/;
+const UNSAFE_CSS_COLOR_FUNC_RE = /(?:url|expression|var|javascript)\s*\(/i;
+const SAFE_HEX_COLOR_RE = /^#(?:[0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$/i;
+const SAFE_RGB_COLOR_RE =
+  /^rgba?\(\s*(?:\d{1,3}(?:\.\d+)?%?)\s*(?:,\s*|\s+)(?:\d{1,3}(?:\.\d+)?%?)\s*(?:,\s*|\s+)(?:\d{1,3}(?:\.\d+)?%?)(?:\s*(?:,|\/)\s*(?:0?\.\d+|1(?:\.0+)?|0|\d{1,3}(?:\.\d+)?%))?\s*\)$/i;
+const SAFE_HSL_COLOR_RE =
+  /^hsla?\(\s*(?:\d+(?:\.\d+)?|\.\d+)(?:deg|rad|grad|turn)?\s*(?:,\s*|\s+)\d{1,3}(?:\.\d+)?%\s*(?:,\s*|\s+)\d{1,3}(?:\.\d+)?%(?:\s*(?:,|\/)\s*(?:0?\.\d+|1(?:\.0+)?|0|\d{1,3}(?:\.\d+)?%))?\s*\)$/i;
+
+/**
+ * 嚴格驗證並消毒 CSS 文字色值（白名單僅接受 #RGB/#RGBA/#RRGGBB/#RRGGBBAA、rgb/rgba、hsl/hsla），
+ * 拒絕分號、大括號、url()、expression() 等注入字串；空字串或非法值回傳 undefined。
+ */
+export function sanitizeCssColorValue(rawColor?: string | null): string | undefined {
+  if (!rawColor || typeof rawColor !== 'string') return undefined;
+  const trimmed = rawColor.trim();
+  if (!trimmed) return undefined;
+  if (UNSAFE_CSS_COLOR_CHARS_RE.test(trimmed) || UNSAFE_CSS_COLOR_FUNC_RE.test(trimmed)) {
+    return undefined;
+  }
+  if (normalizeCssColorToHex(trimmed)) {
+    return trimmed;
+  }
+  if (SAFE_HEX_COLOR_RE.test(trimmed)) {
+    return trimmed;
+  }
+  if (SAFE_RGB_COLOR_RE.test(trimmed) || SAFE_HSL_COLOR_RE.test(trimmed)) {
+    return trimmed;
+  }
+  return undefined;
+}
+
 export function resolveHighlightOption(hlIdOrColor?: string | null): HighlightPaletteOption | undefined {
   if (!hlIdOrColor) return undefined;
   const key = hlIdOrColor.trim().toLowerCase();
@@ -165,6 +196,37 @@ export function isSafeMediaUrl(url?: string | null): boolean {
   return false;
 }
 
+const INLINE_MD_FAST_CHECK_RE = /[\u0000`@$[#*_~=\n]/;
+const STRIP_MD_FAST_CHECK_RE = /[<&#@\[`*_~=]|[^\S ]| {2,}/;
+const INLINE_MD_CACHE_MAX = 1000;
+const INLINE_MD_CACHE_MAX_KEY_LEN = 4096;
+const MAX_INLINE_NESTING_ITERATIONS = 64;
+
+const renderInlineMarkdownCache = new Map<string, string>();
+const stripInlineMarkdownCache = new Map<string, string>();
+
+function getLruCache(cache: Map<string, string>, key: string): string | undefined {
+  const hit = cache.get(key);
+  if (hit !== undefined) {
+    cache.delete(key);
+    cache.set(key, hit);
+  }
+  return hit;
+}
+
+function setLruCache(cache: Map<string, string>, key: string, value: string): void {
+  if (key.length > INLINE_MD_CACHE_MAX_KEY_LEN) return;
+  if (cache.has(key)) {
+    cache.delete(key);
+  } else if (cache.size >= INLINE_MD_CACHE_MAX) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey !== undefined) {
+      cache.delete(oldestKey);
+    }
+  }
+  cache.set(key, value);
+}
+
 /**
  * 將純文字中包含的行內 Markdown 語法轉換為安全且語意化的 HTML
  * 支援：
@@ -180,6 +242,16 @@ export function isSafeMediaUrl(url?: string | null): boolean {
  */
 export function renderInlineMarkdown(rawText: string): string {
   if (!rawText) return '';
+
+  // 純文字快速路徑：無任何行內 Markdown 語法字元或換行時直接安全轉義回傳
+  if (!INLINE_MD_FAST_CHECK_RE.test(rawText)) {
+    return escapeHtml(rawText);
+  }
+
+  const cached = getLruCache(renderInlineMarkdownCache, rawText);
+  if (cached !== undefined) {
+    return cached;
+  }
 
   // 1. 先清除任何 NUL 控制字元防偽造佔位符，再執行原生 HTML 安全轉義，徹底杜絕 XSS
   let text = escapeHtml(rawText.replace(/\u0000/g, ''));
@@ -278,9 +350,10 @@ export function renderInlineMarkdown(rawText: string): string {
   text = text.replace(/\*\*([\s\S]+?)\*\*/g, '<strong class="nraft-inline-bold">$1</strong>');
   text = text.replace(/(?<!\w)__([\s\S]+?)__(?!\w)/g, '<strong class="nraft-inline-bold">$1</strong>');
 
-  // 6.5 底線: [u]text[/u]
+  // 6.5 底線: [u]text[/u]（加上最大迭代次數保護防範 ReDoS）
   let prevUnderlineText = '';
-  while (prevUnderlineText !== text && /\[u\]/.test(text)) {
+  let underlineGuard = 0;
+  while (underlineGuard++ < MAX_INLINE_NESTING_ITERATIONS && prevUnderlineText !== text && /\[u\]/.test(text)) {
     prevUnderlineText = text;
     text = text.replace(/\[u\]((?:(?!\[u\])[\s\S])+?)\[\/u\]/g, '<u class="nraft-inline-underline">$1</u>');
   }
@@ -288,9 +361,10 @@ export function renderInlineMarkdown(rawText: string): string {
   // 7. 刪除線: ~~text~~
   text = text.replace(/~~([\s\S]+?)~~/g, '<del class="nraft-inline-del">$1</del>');
 
-  // 8. 高亮標記: 多色 ==[hl:id]text== 與預設黃色 ==text==（由內而外迴圈解析，支援跨行並自動修復舊版殘留巢狀標記）
+  // 8. 高亮標記: 多色 ==[hl:id]text== 與預設黃色 ==text==（由內而外迴圈解析，含最大迭代次數保護防範 ReDoS）
   let prevHlText = '';
-  while (prevHlText !== text && /==\[hl:[a-z-]+\]/.test(text)) {
+  let hlGuard = 0;
+  while (hlGuard++ < MAX_INLINE_NESTING_ITERATIONS && prevHlText !== text && /==\[hl:[a-z-]+\]/.test(text)) {
     prevHlText = text;
     text = text.replace(/==\[hl:([a-z-]+)\]((?:(?!==\[hl:|==)[\s\S])+?)==/g, (_, rawId, content) => {
       const opt = HIGHLIGHT_BY_ID.get(rawId);
@@ -301,7 +375,8 @@ export function renderInlineMarkdown(rawText: string): string {
     });
   }
   let prevDefaultMarkText = '';
-  while (prevDefaultMarkText !== text && /==/.test(text)) {
+  let defaultMarkGuard = 0;
+  while (defaultMarkGuard++ < MAX_INLINE_NESTING_ITERATIONS && prevDefaultMarkText !== text && /==/.test(text)) {
     prevDefaultMarkText = text;
     text = text.replace(/==((?:(?!==)[\s\S])+?)==/g, (_, content) => {
       const innerHl = content.match(/^\[hl:([a-z-]+)\]([\s\S]+)$/);
@@ -316,9 +391,10 @@ export function renderInlineMarkdown(rawText: string): string {
     });
   }
 
-  // 8.5 行內局部文字顏色: [c:#rrggbb]text[/c]（支援同一區塊內多種不同文字顏色共存）
+  // 8.5 行內局部文字顏色: [c:#rrggbb]text[/c]（支援同一區塊內多種不同文字顏色共存，含 ReDoS 熔斷）
   let prevColorText = '';
-  while (prevColorText !== text && /\[c:#[0-9a-fA-F]{3,6}\]/.test(text)) {
+  let colorGuard = 0;
+  while (colorGuard++ < MAX_INLINE_NESTING_ITERATIONS && prevColorText !== text && /\[c:#[0-9a-fA-F]{3,6}\]/.test(text)) {
     prevColorText = text;
     text = text.replace(/\[c:(#[0-9a-fA-F]{3,6})\]((?:(?!\[c:#)[\s\S])+?)\[\/c\]/g, (_, rawHex, content) => {
       const safeHex = normalizeCssColorToHex(rawHex) || rawHex.toLowerCase();
@@ -341,6 +417,7 @@ export function renderInlineMarkdown(rawText: string): string {
   // 11. 換行符轉為 <br/>
   text = text.replace(/\n/g, '<br/>');
 
+  setLruCache(renderInlineMarkdownCache, rawText, text);
   return text;
 }
 
@@ -350,7 +427,19 @@ export function renderInlineMarkdown(rawText: string): string {
  */
 export function stripInlineMarkdown(rawText?: string): string {
   if (!rawText) return '';
-  let text = String(rawText)
+  const source = String(rawText);
+
+  // 純文字快速路徑：無 HTML / 實體 / Markdown 語法或非常規空白時直接 trim 回傳
+  if (!STRIP_MD_FAST_CHECK_RE.test(source)) {
+    return source.trim();
+  }
+
+  const cached = getLruCache(stripInlineMarkdownCache, source);
+  if (cached !== undefined) {
+    return cached;
+  }
+
+  let text = source
     .replace(/<br\s*\/?>/gi, ' ')
     .replace(/<[^>]+>/g, '')
     .replace(/&nbsp;/g, ' ')
@@ -388,7 +477,9 @@ export function stripInlineMarkdown(rawText?: string): string {
   text = text.replace(/(?<!\*)\*([^\*\n]+?)\*(?!\*)/g, '$1');
   text = text.replace(/(?<![a-zA-Z0-9_])_(?!_)([^_\n]+?)(?<!_)_(?![a-zA-Z0-9_])/g, '$1');
 
-  return text.replace(/\s+/g, ' ').trim();
+  const result = text.replace(/\s+/g, ' ').trim();
+  setLruCache(stripInlineMarkdownCache, source, result);
+  return result;
 }
 
 /**

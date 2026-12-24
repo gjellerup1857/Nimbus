@@ -3,17 +3,16 @@ import { Document, WorkspaceMeta, GraphData, MindmapNode, DocSummary, DocSnapsho
 import { LocalDocStore } from '../services/idb';
 import { ApiService } from '../services/api';
 import { currentWorkspaceId, token } from './auth';
+import { toastMessage } from './ui';
 import { cleanCardTitle } from '../utils/cardDocHelper';
 import { collectDescendantIdsInMeta, extractSubDocIdsFromBlocks } from '../utils/docFilter';
+import { normalizeFolderParentId, sortFoldersStable } from '../utils/folderUtils';
 
 export const WORKSPACE_SYNC_CHANNEL_NAME = 'nraft_workspace_sync';
 export const WORKSPACE_TAB_INSTANCE_ID = `tab-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 
 export function normalizeFolderId(folderId?: string | null): string {
-  if (!folderId) return '';
-  const trimmed = folderId.trim();
-  if (!trimmed || trimmed === 'folder-root' || trimmed === 'root') return '';
-  return trimmed;
+  return normalizeFolderParentId(folderId);
 }
 
 // 單調遞增的工作區快取世代計數器，用於防止切換工作區／登出後飛行中請求回寫污染新工作區快取
@@ -685,14 +684,19 @@ export function applyLocalFolderCreate(
   broadcast = true
 ): void {
   if (!folder?.id) return;
-  if (workspaceMeta.value) {
+  bumpDocFolderMutationSeq();
+  if (
+    workspaceMeta.value &&
+    (!workspaceId || !workspaceMeta.value.workspaceId || workspaceMeta.value.workspaceId === workspaceId)
+  ) {
     const existingFolders = Array.isArray(workspaceMeta.value.folders) ? workspaceMeta.value.folders : [];
     const exists = existingFolders.some((f) => f.id === folder.id);
+    const nextFolders = exists
+      ? existingFolders.map((f) => (f.id === folder.id ? { ...f, ...folder } : f))
+      : [...existingFolders, folder];
     workspaceMeta.value = {
       ...workspaceMeta.value,
-      folders: exists
-        ? existingFolders.map((f) => (f.id === folder.id ? { ...f, ...folder } : f))
-        : [...existingFolders, folder],
+      folders: sortFoldersStable(nextFolders),
     };
   }
   if (broadcast) {
@@ -714,14 +718,19 @@ export function applyLocalFolderUpdate(
   broadcast = true
 ): void {
   if (!updatedFolder?.id) return;
-  if (workspaceMeta.value) {
+  bumpDocFolderMutationSeq();
+  if (
+    workspaceMeta.value &&
+    (!workspaceId || !workspaceMeta.value.workspaceId || workspaceMeta.value.workspaceId === workspaceId)
+  ) {
     const existingFolders = Array.isArray(workspaceMeta.value.folders) ? workspaceMeta.value.folders : [];
     const found = existingFolders.some((f) => f.id === updatedFolder.id);
+    const nextFolders = found
+      ? existingFolders.map((f) => (f.id === updatedFolder.id ? { ...f, ...updatedFolder } : f))
+      : [...existingFolders, updatedFolder];
     workspaceMeta.value = {
       ...workspaceMeta.value,
-      folders: found
-        ? existingFolders.map((f) => (f.id === updatedFolder.id ? { ...f, ...updatedFolder } : f))
-        : [...existingFolders, updatedFolder],
+      folders: sortFoldersStable(nextFolders),
     };
   }
   if (broadcast) {
@@ -731,6 +740,299 @@ export function applyLocalFolderUpdate(
       folder: updatedFolder,
     });
   }
+}
+
+function isActiveRealFolderEntry(folder: Folder | null | undefined): folder is Folder {
+  return Boolean(
+    folder &&
+      folder.id &&
+      folder.id !== 'folder-root' &&
+      folder.name !== '根目錄' &&
+      (!folder.deletedAt || folder.deletedAt <= 0)
+  );
+}
+
+/**
+ * 統一的本地資料夾重排同步 Helper：
+ * - 僅當目前 workspaceMeta.value 屬於該 workspaceId 時更新；
+ * - 若帶 authoritativeFolders，直接以 sortFoldersStable 正規化寫回；
+ * - 否則對同 normalizeFolderParentId(parentId) 的活躍資料夾依 orderedFolderIds + 未列出兄弟追加末尾重算連續 1-based order（1..N），
+ *   並對整體 folders 套用 sortFoldersStable 寫回（不動軟刪除項與其他層級）；
+ * - 必呼叫 bumpDocFolderMutationSeq()，預設廣播 FOLDERS_REORDERED。
+ */
+export function applyLocalFoldersReorder(
+  workspaceId: string,
+  parentId: string,
+  orderedFolderIds: string[],
+  options?: { broadcast?: boolean; authoritativeFolders?: Folder[] }
+): void {
+  const meta = workspaceMeta.value;
+  if (!meta) return;
+  if (workspaceId && meta.workspaceId !== workspaceId) return;
+
+  const hasAuthoritative = Array.isArray(options?.authoritativeFolders);
+  if (!hasAuthoritative && (!Array.isArray(orderedFolderIds) || orderedFolderIds.length === 0)) {
+    return;
+  }
+
+  const normalizedParentId = normalizeFolderParentId(parentId);
+  bumpDocFolderMutationSeq();
+
+  if (hasAuthoritative) {
+    const authoritative = (options!.authoritativeFolders || []).map((f) => ({ ...f }));
+    workspaceMeta.value = {
+      ...meta,
+      folders: sortFoldersStable(authoritative),
+    };
+  } else {
+    const existingFolders = Array.isArray(meta.folders) ? meta.folders : [];
+    const activeSiblings = sortFoldersStable(
+      existingFolders.filter(
+        (f) => isActiveRealFolderEntry(f) && normalizeFolderParentId(f.parentId) === normalizedParentId
+      )
+    );
+    const siblingIdSet = new Set(activeSiblings.map((f) => f.id));
+
+    const seen = new Set<string>();
+    const finalSiblingIds: string[] = [];
+    for (const rawId of orderedFolderIds) {
+      const id = typeof rawId === 'string' ? rawId.trim() : '';
+      if (!id || seen.has(id) || !siblingIdSet.has(id)) continue;
+      seen.add(id);
+      finalSiblingIds.push(id);
+    }
+    for (const sib of activeSiblings) {
+      if (!seen.has(sib.id)) {
+        seen.add(sib.id);
+        finalSiblingIds.push(sib.id);
+      }
+    }
+
+    const orderById = new Map<string, number>();
+    finalSiblingIds.forEach((id, idx) => {
+      orderById.set(id, idx + 1);
+    });
+
+    const nextFolders = existingFolders.map((f) => {
+      if (
+        isActiveRealFolderEntry(f) &&
+        normalizeFolderParentId(f.parentId) === normalizedParentId &&
+        orderById.has(f.id)
+      ) {
+        const nextOrder = orderById.get(f.id)!;
+        return f.order === nextOrder ? f : { ...f, order: nextOrder };
+      }
+      return f;
+    });
+
+    workspaceMeta.value = {
+      ...meta,
+      folders: sortFoldersStable(nextFolders),
+    };
+  }
+
+  if (options?.broadcast !== false) {
+    broadcastWorkspaceSyncEvent({
+      type: 'FOLDERS_REORDERED',
+      wsId: workspaceId || meta.workspaceId,
+      parentId: normalizedParentId,
+      orderedFolderIds: Array.isArray(orderedFolderIds) ? orderedFolderIds : [],
+      ...(hasAuthoritative ? { authoritativeFolders: options!.authoritativeFolders } : {}),
+    });
+  }
+}
+
+interface FolderReorderChannelState {
+  workspaceId: string;
+  parentId: string;
+  inFlight: boolean;
+  latestGen: number;
+  pendingOrderedIds: string[] | null;
+  waiters: Array<{ gen: number; resolve: (ok: boolean) => void }>;
+}
+
+const folderReorderChannels = new Map<string, FolderReorderChannelState>();
+let folderReorderQueueEpoch = 0;
+
+function getFolderReorderChannelKey(workspaceId: string, parentId: string): string {
+  return `${workspaceId}::${normalizeFolderParentId(parentId)}`;
+}
+
+async function drainFolderReorderChannel(
+  key: string,
+  channel: FolderReorderChannelState,
+  epoch: number
+): Promise<void> {
+  channel.inFlight = true;
+  let lastOutcome = true;
+
+  try {
+    while (epoch === folderReorderQueueEpoch && channel.pendingOrderedIds !== null) {
+      const batchIds = channel.pendingOrderedIds;
+      const batchGen = channel.latestGen;
+      channel.pendingOrderedIds = null;
+
+      try {
+        const res = await ApiService.reorderFolders(channel.workspaceId, channel.parentId, batchIds);
+        if (epoch !== folderReorderQueueEpoch) {
+          return;
+        }
+        // 若飛行期間已有更新的排隊快照，絕不以舊回應覆寫本地狀態，直接續送最新快照
+        if (batchGen !== channel.latestGen || channel.pendingOrderedIds !== null) {
+          continue;
+        }
+        if (
+          Array.isArray(res?.folders) &&
+          workspaceMeta.value?.workspaceId === channel.workspaceId
+        ) {
+          applyLocalFoldersReorder(channel.workspaceId, channel.parentId, batchIds, {
+            broadcast: false,
+            authoritativeFolders: res.folders,
+          });
+        }
+        lastOutcome = true;
+      } catch (err) {
+        if (epoch !== folderReorderQueueEpoch) {
+          return;
+        }
+        // 若失敗時已有更新的待送快照，不彈錯、不回滾，直接續送最新快照
+        if (batchGen !== channel.latestGen || channel.pendingOrderedIds !== null) {
+          continue;
+        }
+        const errDetail = err instanceof Error && err.message ? err.message : '請稍後再試';
+        toastMessage.value = { text: `資料夾排序儲存失敗：${errDetail}` };
+
+        try {
+          const freshMeta = await ApiService.getMeta(channel.workspaceId);
+          if (
+            epoch === folderReorderQueueEpoch &&
+            batchGen === channel.latestGen &&
+            channel.pendingOrderedIds === null &&
+            freshMeta &&
+            Array.isArray(freshMeta.folders) &&
+            workspaceMeta.value?.workspaceId === channel.workspaceId
+          ) {
+            applyLocalFoldersReorder(channel.workspaceId, channel.parentId, [], {
+              broadcast: false,
+              authoritativeFolders: freshMeta.folders,
+            });
+          }
+        } catch {
+          // 校正請求亦失敗時不以過期本地快照硬覆蓋，避免 unhandled rejection
+        }
+
+        if (epoch !== folderReorderQueueEpoch) {
+          return;
+        }
+        if (batchGen !== channel.latestGen || channel.pendingOrderedIds !== null) {
+          continue;
+        }
+        lastOutcome = false;
+      }
+    }
+  } finally {
+    if (epoch === folderReorderQueueEpoch) {
+      channel.inFlight = false;
+      if (channel.pendingOrderedIds !== null) {
+        void drainFolderReorderChannel(key, channel, epoch);
+      } else {
+        if (folderReorderChannels.get(key) === channel) {
+          folderReorderChannels.delete(key);
+        }
+        const waiters = channel.waiters.splice(0, channel.waiters.length);
+        for (const waiter of waiters) {
+          waiter.resolve(lastOutcome);
+        }
+      }
+    }
+  }
+}
+
+/**
+ * 序列化合併資料夾重排佇列：
+ * - 依 `${workspaceId}::${normalizeFolderParentId(parentId)}` 隔離通道；
+ * - 每次呼叫立刻同步執行 applyLocalFoldersReorder（0ms 即時響應 + 遞增 MutationSeq）；
+ * - 同一通道同時最多 1 支 API 請求飛行中，連續拖曳自動合併中間態；
+ * - 舊回應絕不倒蓋新狀態；失敗且為最新一代時顯示友善錯誤提示並向後端 getMeta 校正。
+ */
+export function enqueueFolderReorder(
+  workspaceId: string,
+  parentId: string,
+  orderedFolderIds: string[]
+): Promise<boolean> {
+  const normalizedIds: string[] = [];
+  const seen = new Set<string>();
+  for (const rawId of orderedFolderIds || []) {
+    const id = typeof rawId === 'string' ? rawId.trim() : '';
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    normalizedIds.push(id);
+  }
+  if (!workspaceId || normalizedIds.length === 0) {
+    return Promise.resolve(false);
+  }
+
+  const normalizedParentId = normalizeFolderParentId(parentId);
+  const key = getFolderReorderChannelKey(workspaceId, normalizedParentId);
+
+  // 0ms 即時更新本地狀態、遞增 MutationSeq 並廣播給同瀏覽器其他分頁
+  applyLocalFoldersReorder(workspaceId, normalizedParentId, normalizedIds);
+
+  let channel = folderReorderChannels.get(key);
+  if (!channel) {
+    channel = {
+      workspaceId,
+      parentId: normalizedParentId,
+      inFlight: false,
+      latestGen: 0,
+      pendingOrderedIds: null,
+      waiters: [],
+    };
+    folderReorderChannels.set(key, channel);
+  }
+
+  channel.latestGen += 1;
+  const myGen = channel.latestGen;
+  channel.pendingOrderedIds = normalizedIds;
+
+  const resultPromise = new Promise<boolean>((resolve) => {
+    channel!.waiters.push({ gen: myGen, resolve });
+  });
+
+  if (!channel.inFlight) {
+    void drainFolderReorderChannel(key, channel, folderReorderQueueEpoch);
+  }
+
+  return resultPromise;
+}
+
+/**
+ * 查詢目前是否有待送出或飛行中的資料夾重排請求（未傳 workspaceId 時檢查全域）。
+ */
+export function hasPendingFolderReorder(workspaceId?: string): boolean {
+  for (const ch of folderReorderChannels.values()) {
+    if (workspaceId && ch.workspaceId !== workspaceId) continue;
+    if (ch.inFlight || ch.pendingOrderedIds !== null) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * 僅供測試清理使用：重置重排佇列並安全結束既有等待中的 Promise。
+ */
+export function resetFolderReorderQueueForTest(): void {
+  folderReorderQueueEpoch += 1;
+  for (const ch of folderReorderChannels.values()) {
+    ch.inFlight = false;
+    ch.pendingOrderedIds = null;
+    const waiters = ch.waiters.splice(0, ch.waiters.length);
+    for (const waiter of waiters) {
+      waiter.resolve(false);
+    }
+  }
+  folderReorderChannels.clear();
 }
 
 /**
@@ -785,9 +1087,11 @@ export async function applyLocalFolderDelete(
     }
     workspaceMeta.value = {
       ...workspaceMeta.value,
-      folders: existingFolders
-        .filter((f) => !deletedFolderSet.has(f.id))
-        .map((f) => (f.parentId && deletedFolderSet.has(f.parentId) ? { ...f, parentId: '' } : f)),
+      folders: sortFoldersStable(
+        existingFolders
+          .filter((f) => !deletedFolderSet.has(f.id))
+          .map((f) => (f.parentId && deletedFolderSet.has(f.parentId) ? { ...f, parentId: '' } : f))
+      ),
       docMeta: nextDocMeta,
     };
   }

@@ -57,7 +57,7 @@
   inset: 0;
   padding: 16px;
   box-sizing: border-box;
-  background: rgba(0, 0, 0, 0.45);
+  background: var(--gm-scrim, rgba(15, 23, 42, 0.42));
   backdrop-filter: blur(6px);
   -webkit-backdrop-filter: blur(6px);
   display: flex;
@@ -77,7 +77,7 @@
     padding: 0 !important;
     backdrop-filter: blur(8px);
     -webkit-backdrop-filter: blur(8px);
-    background: rgba(0, 0, 0, 0.55);
+    background: var(--gm-scrim, rgba(15, 23, 42, 0.42));
   }
 }
 
@@ -607,7 +607,7 @@ body.light-theme .nraft-settings-ws-dropdown {
       justify-content: space-between !important;
 
       &:active {
-        background: rgba(0, 0, 0, 0.06) !important;
+        background: var(--gm-surface-container-high, rgba(15, 23, 42, 0.06)) !important;
       }
 
       &--danger:active {
@@ -648,7 +648,7 @@ body.light-theme .nraft-settings-ws-dropdown {
     display: block;
     position: fixed;
     inset: 0;
-    background: rgba(0, 0, 0, 0.4);
+    background: var(--gm-scrim, rgba(15, 23, 42, 0.42));
     backdrop-filter: blur(3px);
     -webkit-backdrop-filter: blur(3px);
     z-index: 29999;

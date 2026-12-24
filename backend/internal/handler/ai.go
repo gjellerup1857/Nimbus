@@ -3,25 +3,28 @@ package handler
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
-	"syscall"
+	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 	"nraft.do/backend/internal/auth"
 	"nraft.do/backend/internal/model"
+	"nraft.do/backend/internal/netutil"
 	"nraft.do/backend/internal/publish"
 	"nraft.do/backend/internal/storage"
 )
@@ -43,6 +46,7 @@ type AIHandler struct {
 	AllowLocalhostForTest     bool             // 僅供單元測試對接本地 httptest.Server 使用
 	NowFunc                   func() time.Time // 可選：供測試注入時間驗證 14 天過期清理
 	geminiNativeOriginForTest string           // 僅供 AllowLocalhostForTest 測試原生 Gemini 端點
+	openRouterFreeCache       openRouterFreeModelCache
 }
 
 type AIChatHistoryMessage struct {
@@ -138,19 +142,19 @@ func (h *AIHandler) resolveAIConfig(r *http.Request, wsID string, req AIChatRequ
 			if ctxRole, ok := r.Context().Value(WorkspaceRoleKey).(string); ok && ctxRole != "" {
 				wsRole = ctxRole
 			} else {
-				wsRole, _, _ = GetWorkspaceUserRole(h.DataDir, userID, wsID)
+				wsRole, _, _ = getWorkspaceUserRoleCached(h.DataDir, userID, wsID)
 			}
 		}
 
-		metaPath := filepath.Join(h.DataDir, "workspaces", wsID, "meta.json")
-		var meta model.WorkspaceMeta
 		rUnlock := rLockWorkspace(h.DataDir, wsID)
-		readErr := storage.ReadJSON(metaPath, &meta)
+		cachedMeta, readErr := readMetaCached(h.DataDir, wsID)
 		rUnlock()
 
 		// 僅允許工作區授權成員（或無擁有者之本地測試空間）讀取工作區 AI 設定與金鑰，防跨租戶盜刷 AIKey
 		canReadWorkspaceSettings := false
-		if readErr == nil {
+		var meta model.WorkspaceMeta
+		if readErr == nil && cachedMeta != nil {
+			meta = cachedMeta.meta
 			if userID != "" {
 				canReadWorkspaceSettings = wsRole == "owner" || wsRole == "editor" || wsRole == "viewer"
 			} else if strings.TrimSpace(meta.OwnerEmail) == "" || isOrphanLocalEmail(meta.OwnerEmail) {
@@ -263,7 +267,11 @@ func (h *AIHandler) resolveAIConfig(r *http.Request, wsID string, req AIChatRequ
 			cfg.Model = "gpt-4o-mini"
 		}
 	} else if isNonTextGenerationModel(cfg.Model, "", nil) {
-		cfg.Model = fallbackTextModelForProvider(cfg.Provider)
+		if cfg.Provider == "openrouter" && isOpenRouterFreeModel(cfg.Model) {
+			cfg.Model = "openrouter/free"
+		} else {
+			cfg.Model = fallbackTextModelForProvider(cfg.Provider)
+		}
 	}
 
 	return cfg
@@ -339,6 +347,307 @@ func isNonTextGenerationModel(modelID string, modality string, outputModalities 
 	return false
 }
 
+// isOpenRouterFreeModel 判定是否為 OpenRouter 免費路由器或 `:free` 免費模型
+func isOpenRouterFreeModel(modelID string) bool {
+	lower := strings.ToLower(strings.TrimSpace(modelID))
+	return lower == "openrouter/free" || strings.HasSuffix(lower, ":free")
+}
+
+// isUnsupportedOpenRouterChatModel 強化過濾 OpenRouter 中無法執行一般文字對話的模型：
+// 涵蓋既有非文字生成模型、`~` 實驗別名、工具專用／安全審核模型，以及僅支援工具呼叫參數卻缺乏任何文字生成參數之模型。
+func isUnsupportedOpenRouterChatModel(id, name string, outputModalities []string, modality string, supportedParameters []string) bool {
+	if isNonTextGenerationModel(id, modality, outputModalities) {
+		return true
+	}
+
+	trimmedID := strings.TrimSpace(id)
+	if strings.HasPrefix(trimmedID, "~") {
+		return true
+	}
+
+	splitTokens := func(s string) []string {
+		return strings.FieldsFunc(strings.ToLower(strings.TrimSpace(s)), func(r rune) bool {
+			return r == '/' || r == '-' || r == '_' || r == '.' || r == ':' || r == ' ' || r == '(' || r == ')' || r == '[' || r == ']'
+		})
+	}
+	for _, rawText := range []string{trimmedID, name} {
+		for _, tok := range splitTokens(rawText) {
+			switch tok {
+			case "toolcall", "guard", "safeguard", "shieldgemma":
+				return true
+			}
+		}
+	}
+
+	if len(supportedParameters) > 0 {
+		hasTextGenParam := false
+		hasToolParam := false
+		hasOtherParam := false
+		for _, p := range supportedParameters {
+			param := strings.ToLower(strings.TrimSpace(p))
+			if param == "" {
+				continue
+			}
+			switch param {
+			case "max_tokens", "max_completion_tokens", "temperature", "top_p", "stop", "frequency_penalty", "presence_penalty":
+				hasTextGenParam = true
+			case "tools", "tool_choice", "parallel_tool_calls":
+				hasToolParam = true
+			default:
+				hasOtherParam = true
+			}
+		}
+		if !hasTextGenParam && hasToolParam && !hasOtherParam {
+			return true
+		}
+	}
+
+	return false
+}
+
+const (
+	openRouterFreeCacheTTL        = 5 * time.Minute
+	openRouterFreeCacheMaxEntries = 32
+	openRouterFreeMaxCandidates   = 4
+	openRouterFreeMaxCachePicks   = 2
+	openRouterFreeRefreshTimeout  = 5 * time.Second
+)
+
+type cachedOpenRouterFreeModel struct {
+	ID            string
+	SupportsImage bool
+}
+
+type openRouterFreeModelCacheEntry struct {
+	models    []cachedOpenRouterFreeModel
+	fetchedAt time.Time
+}
+
+type openRouterFreeModelCache struct {
+	mu      sync.RWMutex
+	entries map[string]openRouterFreeModelCacheEntry
+}
+
+func (h *AIHandler) nowTime() time.Time {
+	if h != nil && h.NowFunc != nil {
+		return h.NowFunc()
+	}
+	return time.Now()
+}
+
+func (h *AIHandler) storeOpenRouterFreeModelsCache(baseURL string, models []cachedOpenRouterFreeModel) {
+	if h == nil {
+		return
+	}
+	key := normalizeBaseURLForCompare(baseURL)
+	if key == "" {
+		return
+	}
+	now := h.nowTime()
+	cp := make([]cachedOpenRouterFreeModel, len(models))
+	copy(cp, models)
+
+	h.openRouterFreeCache.mu.Lock()
+	defer h.openRouterFreeCache.mu.Unlock()
+	if h.openRouterFreeCache.entries == nil {
+		h.openRouterFreeCache.entries = make(map[string]openRouterFreeModelCacheEntry)
+	}
+	if len(h.openRouterFreeCache.entries) >= openRouterFreeCacheMaxEntries {
+		for k, entry := range h.openRouterFreeCache.entries {
+			if now.Sub(entry.fetchedAt) >= openRouterFreeCacheTTL {
+				delete(h.openRouterFreeCache.entries, k)
+			}
+		}
+		if len(h.openRouterFreeCache.entries) >= openRouterFreeCacheMaxEntries {
+			h.openRouterFreeCache.entries = make(map[string]openRouterFreeModelCacheEntry)
+		}
+	}
+	h.openRouterFreeCache.entries[key] = openRouterFreeModelCacheEntry{
+		models:    cp,
+		fetchedAt: now,
+	}
+}
+
+func (h *AIHandler) getOpenRouterFreeModelsCache(baseURL string) ([]cachedOpenRouterFreeModel, bool) {
+	if h == nil {
+		return nil, false
+	}
+	key := normalizeBaseURLForCompare(baseURL)
+	if key == "" {
+		return nil, false
+	}
+	now := h.nowTime()
+
+	h.openRouterFreeCache.mu.RLock()
+	defer h.openRouterFreeCache.mu.RUnlock()
+	entry, ok := h.openRouterFreeCache.entries[key]
+	if !ok || now.Sub(entry.fetchedAt) >= openRouterFreeCacheTTL {
+		return nil, false
+	}
+	cp := make([]cachedOpenRouterFreeModel, len(entry.models))
+	copy(cp, entry.models)
+	return cp, true
+}
+
+func modelSupportsImageInput(modality string, inputModalities []string) bool {
+	for _, m := range inputModalities {
+		if strings.EqualFold(strings.TrimSpace(m), "image") {
+			return true
+		}
+	}
+	if idx := strings.Index(modality, "->"); idx >= 0 {
+		inPart := strings.ToLower(strings.TrimSpace(modality[:idx]))
+		if strings.Contains(inPart, "image") {
+			return true
+		}
+	}
+	return false
+}
+
+// getOrRefreshOpenRouterFreeModels 優先讀取 5 分鐘 TTL 快取；若過期才發送一次 5 秒短逾時 GET /models 更新。
+// 若端點未實作 /models 或短逾時失敗，則優雅降級回傳 nil，不阻塞主備援管線。
+func (h *AIHandler) getOrRefreshOpenRouterFreeModels(ctx context.Context, r *http.Request, cfg resolvedAIConfig) []cachedOpenRouterFreeModel {
+	if cached, ok := h.getOpenRouterFreeModelsCache(cfg.BaseURL); ok {
+		return cached
+	}
+
+	if _, err := h.validateExternalAIBaseURL(cfg.BaseURL); err != nil {
+		return nil
+	}
+
+	refreshCtx, cancel := context.WithTimeout(ctx, openRouterFreeRefreshTimeout)
+	defer cancel()
+
+	modelsURL := strings.TrimRight(cfg.BaseURL, "/") + "/models"
+	apiReq, err := http.NewRequestWithContext(refreshCtx, http.MethodGet, modelsURL, nil)
+	if err != nil {
+		return nil
+	}
+	if cfg.APIKey != "" {
+		apiReq.Header.Set("Authorization", "Bearer "+cfg.APIKey)
+	}
+	apiReq.Header.Set("Accept", "application/json")
+	setOpenRouterHeaders(apiReq, r)
+
+	client := h.newSafeHTTPClient(openRouterFreeRefreshTimeout)
+	defer client.CloseIdleConnections()
+
+	resp, err := client.Do(apiReq)
+	if err != nil {
+		return nil
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil
+	}
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 12*1024*1024))
+	if err != nil {
+		return nil
+	}
+
+	var parsed struct {
+		Data []struct {
+			ID           string `json:"id"`
+			Name         string `json:"name"`
+			Architecture *struct {
+				Modality         string   `json:"modality"`
+				InputModalities  []string `json:"input_modalities"`
+				OutputModalities []string `json:"output_modalities"`
+			} `json:"architecture"`
+			SupportedParameters []string `json:"supported_parameters"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return nil
+	}
+
+	freeModels := make([]cachedOpenRouterFreeModel, 0, 16)
+	seen := make(map[string]bool)
+	for _, item := range parsed.Data {
+		id := strings.TrimSpace(item.ID)
+		if id == "" || !isOpenRouterFreeModel(id) || strings.EqualFold(id, "openrouter/free") {
+			continue
+		}
+		lowerID := strings.ToLower(id)
+		if seen[lowerID] {
+			continue
+		}
+		var modality string
+		var inMods, outMods []string
+		if item.Architecture != nil {
+			modality = item.Architecture.Modality
+			inMods = item.Architecture.InputModalities
+			outMods = item.Architecture.OutputModalities
+		}
+		if isUnsupportedOpenRouterChatModel(id, item.Name, outMods, modality, item.SupportedParameters) {
+			continue
+		}
+		seen[lowerID] = true
+		freeModels = append(freeModels, cachedOpenRouterFreeModel{
+			ID:            id,
+			SupportsImage: modelSupportsImageInput(modality, inMods),
+		})
+	}
+
+	h.storeOpenRouterFreeModelsCache(cfg.BaseURL, freeModels)
+	return freeModels
+}
+
+func selectCachedOpenRouterFreeCandidates(cached []cachedOpenRouterFreeModel, exclude map[string]bool, needsImage bool, maxCount int) []string {
+	if maxCount <= 0 || len(cached) == 0 {
+		return nil
+	}
+	picked := make([]string, 0, maxCount)
+	seen := make(map[string]bool, len(exclude)+maxCount)
+	for k, v := range exclude {
+		if v {
+			seen[strings.ToLower(strings.TrimSpace(k))] = true
+		}
+	}
+	tryAdd := func(id string) bool {
+		lower := strings.ToLower(strings.TrimSpace(id))
+		if lower == "" || lower == "openrouter/free" || seen[lower] {
+			return false
+		}
+		seen[lower] = true
+		picked = append(picked, id)
+		return len(picked) >= maxCount
+	}
+
+	if needsImage {
+		// 優先精選已知支援圖片之免費視覺模型
+		preferredVision := []string{
+			"google/gemma-4-31b-it:free",
+			"nvidia/nemotron-3.5-super-vl:free",
+		}
+		for _, pref := range preferredVision {
+			for _, m := range cached {
+				if m.SupportsImage && strings.EqualFold(m.ID, pref) {
+					if tryAdd(m.ID) {
+						return picked
+					}
+				}
+			}
+		}
+		for _, m := range cached {
+			if m.SupportsImage {
+				if tryAdd(m.ID) {
+					return picked
+				}
+			}
+		}
+	}
+
+	for _, m := range cached {
+		if tryAdd(m.ID) {
+			return picked
+		}
+	}
+	return picked
+}
+
 // HasWorkspaceBYOK 安全檢查指定工作區是否已設定 BYOK 金鑰（嚴格限工作區成員，絕不含伺服器環境變數回退）
 func (h *AIHandler) HasWorkspaceBYOK(r *http.Request, wsID string) bool {
 	if h == nil || wsID == "" || !isSafeDocID(wsID) {
@@ -358,18 +667,17 @@ func (h *AIHandler) HasWorkspaceBYOK(r *http.Request, wsID string) bool {
 			}
 		}
 		if wsRole == "" {
-			wsRole, _, _ = GetWorkspaceUserRole(h.DataDir, userID, wsID)
+			wsRole, _, _ = getWorkspaceUserRoleCached(h.DataDir, userID, wsID)
 		}
 	}
 
-	metaPath := filepath.Join(h.DataDir, "workspaces", wsID, "meta.json")
-	var meta model.WorkspaceMeta
 	rUnlock := rLockWorkspace(h.DataDir, wsID)
-	readErr := storage.ReadJSON(metaPath, &meta)
+	cachedMeta, readErr := readMetaCached(h.DataDir, wsID)
 	rUnlock()
-	if readErr != nil {
+	if readErr != nil || cachedMeta == nil {
 		return false
 	}
+	meta := cachedMeta.meta
 
 	if userID != "" {
 		if wsRole != "owner" && wsRole != "editor" && wsRole != "viewer" {
@@ -477,153 +785,90 @@ func isLoopbackURL(raw string) bool {
 	return false
 }
 
-var forbiddenSSRFPrefixes = func() []netip.Prefix {
-	cidrs := []string{
-		"0.0.0.0/8",
-		"10.0.0.0/8",
-		"100.64.0.0/10",
-		"127.0.0.0/8",
-		"169.254.0.0/16",
-		"172.16.0.0/12",
-		"192.0.0.0/24",
-		"192.0.2.0/24",
-		"192.168.0.0/16",
-		"198.18.0.0/15",
-		"198.51.100.0/24",
-		"203.0.113.0/24",
-		"224.0.0.0/4",
-		"240.0.0.0/4",
-		"255.255.255.255/32",
-		"::/128",
-		"::1/128",
-		"64:ff9b::/96",
-		"100::/64",
-		"2001:db8::/32",
-		"fc00::/7",
-		"fe80::/10",
-		"ff00::/8",
-	}
-	out := make([]netip.Prefix, 0, len(cidrs))
-	for _, c := range cidrs {
-		out = append(out, netip.MustParsePrefix(c))
-	}
-	return out
-}()
-
 func isLoopbackIP(ip net.IP) bool {
-	if ip == nil {
-		return false
-	}
-	addr, ok := netip.AddrFromSlice(ip)
-	if !ok {
-		return false
-	}
-	return addr.Unmap().IsLoopback()
+	return netutil.IsLoopbackIP(ip)
 }
 
-// isNonPublicIP 以 net/netip 搭配 addr.Unmap() 嚴格封鎖所有非公網 IP（含 IPv4-mapped IPv6、CGNAT 100.64.0.0/10、保留與文件網段）
+// isNonPublicIP 委託共用 netutil.IsNonPublicIP 嚴格封鎖所有非公網 IP（含 IPv4-mapped IPv6、CGNAT 100.64.0.0/10、保留與文件網段）
 func isNonPublicIP(ip net.IP) bool {
-	if ip == nil {
-		return true
-	}
-	addr, ok := netip.AddrFromSlice(ip)
-	if !ok {
-		return true
-	}
-	addr = addr.Unmap()
-	if !addr.IsValid() ||
-		addr.IsLoopback() ||
-		addr.IsPrivate() ||
-		addr.IsLinkLocalUnicast() ||
-		addr.IsLinkLocalMulticast() ||
-		addr.IsInterfaceLocalMulticast() ||
-		addr.IsMulticast() ||
-		addr.IsUnspecified() {
-		return true
-	}
-	for _, pfx := range forbiddenSSRFPrefixes {
-		if pfx.Contains(addr) {
-			return true
-		}
-	}
-	return false
+	return netutil.IsNonPublicIP(ip)
 }
 
 func isForbiddenIP(ip net.IP) bool {
-	return isNonPublicIP(ip)
+	return netutil.IsNonPublicIP(ip)
 }
 
-// validateExternalAIBaseURL 驗證外部 AI API URL 與解析後位址，阻斷 SSRF 探測內網或雲端 Metadata
-func (h *AIHandler) validateExternalAIBaseURL(rawURL string) (*url.URL, error) {
-	parsed, err := url.Parse(strings.TrimSpace(rawURL))
-	if err != nil || parsed == nil || parsed.Host == "" {
-		return nil, fmt.Errorf("無效的 API Base URL")
-	}
-	scheme := strings.ToLower(parsed.Scheme)
-	if scheme != "https" && !(h.AllowLocalhostForTest && scheme == "http") && !(os.Getenv("ALLOW_LOCAL_AI_URL") == "true" && scheme == "http") {
-		return nil, fmt.Errorf("API Base URL 僅允許 HTTPS 協定")
-	}
-
-	host := strings.ToLower(parsed.Hostname())
-	if host == "" {
-		return nil, fmt.Errorf("API Base URL 缺少有效主機名稱")
-	}
-	if host == "metadata.google.internal" || strings.HasSuffix(host, ".internal") {
-		return nil, fmt.Errorf("禁止存取內部網路主機")
-	}
-
+func (h *AIHandler) aiValidateOptions() netutil.ValidateOptions {
 	allowLocal := h.AllowLocalhostForTest || os.Getenv("ALLOW_LOCAL_AI_URL") == "true"
-	if ip := net.ParseIP(host); ip != nil {
-		if isForbiddenIP(ip) && !(allowLocal && isLoopbackIP(ip)) {
-			return nil, fmt.Errorf("禁止存取私有或保留 IP 位址")
-		}
-	} else if host == "localhost" && !allowLocal {
-		return nil, fmt.Errorf("禁止在正式環境存取 localhost")
+	return netutil.ValidateOptions{
+		AllowHTTP:         allowLocal,
+		RequireHTTPS:      !allowLocal,
+		AllowLocalhost:    allowLocal,
+		BlockPrivateHosts: true,
 	}
+}
 
+type aiTransportCacheKey struct {
+	headerTimeout time.Duration
+	allowLocal    bool
+}
+
+var sharedAITransports sync.Map // aiTransportCacheKey -> *http.Transport
+
+func getSharedAISafeTransport(headerTimeout time.Duration, allowLocal bool) *http.Transport {
+	if !allowLocal && headerTimeout <= 0 {
+		return netutil.SafeTransport()
+	}
+	key := aiTransportCacheKey{
+		headerTimeout: headerTimeout,
+		allowLocal:    allowLocal,
+	}
+	if v, ok := sharedAITransports.Load(key); ok {
+		return v.(*http.Transport)
+	}
+	tr := netutil.NewSafeTransport(netutil.DefaultDialTimeout, headerTimeout, allowLocal)
+	actual, _ := sharedAITransports.LoadOrStore(key, tr)
+	return actual.(*http.Transport)
+}
+
+// validateExternalAIBaseURL 委託 netutil.ValidateExternalURL 驗證外部 AI API URL，阻斷 SSRF 且絕不洩漏解析後的內網 IP
+func (h *AIHandler) validateExternalAIBaseURL(rawURL string) (*url.URL, error) {
+	opts := h.aiValidateOptions()
+	parsed, err := netutil.ValidateExternalURL(rawURL, opts)
+	if err != nil {
+		if errors.Is(err, netutil.ErrInvalidURL) {
+			return nil, fmt.Errorf("無效的 API Base URL")
+		}
+		return nil, fmt.Errorf("API Base URL 不受允許：%w", netutil.ErrBlockedAddress)
+	}
 	return parsed, nil
 }
 
 func (h *AIHandler) newSafeHTTPClient(timeout time.Duration) *http.Client {
-	allowLocal := h.AllowLocalhostForTest || os.Getenv("ALLOW_LOCAL_AI_URL") == "true"
-	dialer := &net.Dialer{
-		Timeout:   10 * time.Second,
-		KeepAlive: 30 * time.Second,
-		Control: func(network, address string, c syscall.RawConn) error {
-			host, _, err := net.SplitHostPort(address)
-			if err != nil {
-				return err
-			}
-			ip := net.ParseIP(host)
-			if ip == nil {
-				return fmt.Errorf("無法解析 IP 位址")
-			}
-			if isForbiddenIP(ip) && !(allowLocal && isLoopbackIP(ip)) {
-				return fmt.Errorf("拒絕連線至受限制的內網 IP: %s", host)
-			}
-			return nil
-		},
-	}
+	return h.newSafeHTTPClientWithTimeouts(timeout, timeout)
+}
 
-	transport := &http.Transport{
-		DialContext:           dialer.DialContext,
-		TLSHandshakeTimeout:   10 * time.Second,
-		ResponseHeaderTimeout: timeout,
-		IdleConnTimeout:       15 * time.Second,
+// newSafeStreamingHTTPClient 建立專供 SSE 串流使用的安全 HTTP Client：
+// 僅針對回應標頭套用 headerTimeout（預設 60 秒），整段連線總逾時放寬至 5 分鐘，
+// 避免免費推理模型長時間思考與分段輸出遭 60 秒整段逾時腰斬，同時複用安全 Keep-Alive 連線池與完整 SSRF 防護。
+func (h *AIHandler) newSafeStreamingHTTPClient(headerTimeout time.Duration) *http.Client {
+	if headerTimeout <= 0 {
+		headerTimeout = 60 * time.Second
 	}
+	totalTimeout := 5 * time.Minute
+	if headerTimeout > totalTimeout {
+		totalTimeout = headerTimeout
+	}
+	return h.newSafeHTTPClientWithTimeouts(headerTimeout, totalTimeout)
+}
 
+func (h *AIHandler) newSafeHTTPClientWithTimeouts(headerTimeout, totalTimeout time.Duration) *http.Client {
+	opts := h.aiValidateOptions()
+	tr := getSharedAISafeTransport(headerTimeout, opts.AllowLocalhost)
 	return &http.Client{
-		Timeout:   timeout,
-		Transport: transport,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 3 {
-				return fmt.Errorf("過多重新導向")
-			}
-			req.Header.Del("Authorization")
-			req.Header.Del("Cookie")
-			_, err := h.validateExternalAIBaseURL(req.URL.String())
-			return err
-		},
+		Timeout:       totalTimeout,
+		Transport:     tr,
+		CheckRedirect: netutil.DefaultCheckRedirect(opts, 3),
 	}
 }
 
@@ -638,6 +883,97 @@ func setOpenRouterHeaders(req *http.Request, r *http.Request) {
 	req.Header.Set("X-Title", "Nraft.do")
 }
 
+const (
+	openRouterPrivacyHint    = "（請前往 OpenRouter 隱私設定 https://openrouter.ai/settings/privacy 開啟「Free model publication」後重試）"
+	maxUpstreamErrorMsgRunes = 360
+)
+
+func isOpenRouterDataPolicyError(msg string) bool {
+	lower := strings.ToLower(msg)
+	return strings.Contains(lower, "data policy") ||
+		strings.Contains(lower, "free model publication") ||
+		strings.Contains(lower, "zero data retention")
+}
+
+func truncateRunesWithEllipsis(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	if maxRunes <= 3 {
+		return string(runes[:maxRunes])
+	}
+	return string(runes[:maxRunes-3]) + "..."
+}
+
+func finalizeUpstreamErrorMessage(msg string) string {
+	trimmed := strings.TrimSpace(msg)
+	if trimmed == "" {
+		return ""
+	}
+	if isOpenRouterDataPolicyError(trimmed) && !strings.Contains(trimmed, "openrouter.ai/settings/privacy") {
+		hintRunes := len([]rune(openRouterPrivacyHint))
+		maxBase := maxUpstreamErrorMsgRunes - hintRunes
+		if maxBase < 40 {
+			maxBase = 40
+		}
+		return truncateRunesWithEllipsis(trimmed, maxBase) + openRouterPrivacyHint
+	}
+	return truncateRunesWithEllipsis(trimmed, maxUpstreamErrorMsgRunes)
+}
+
+func extractNestedErrorDetailFromMap(m map[string]interface{}) string {
+	if m == nil {
+		return ""
+	}
+	if errVal, ok := m["error"]; ok && errVal != nil {
+		switch ev := errVal.(type) {
+		case string:
+			if s := strings.TrimSpace(ev); s != "" {
+				return s
+			}
+		case map[string]interface{}:
+			for _, k := range []string{"message", "detail", "msg"} {
+				if s, ok := ev[k].(string); ok && strings.TrimSpace(s) != "" {
+					return strings.TrimSpace(s)
+				}
+			}
+		}
+	}
+	for _, k := range []string{"message", "detail", "msg"} {
+		if s, ok := m[k].(string); ok && strings.TrimSpace(s) != "" {
+			return strings.TrimSpace(s)
+		}
+	}
+	return ""
+}
+
+func extractNestedRawError(rawVal interface{}) string {
+	switch rv := rawVal.(type) {
+	case string:
+		trimmed := strings.TrimSpace(rv)
+		if trimmed == "" {
+			return ""
+		}
+		if strings.HasPrefix(trimmed, "{") {
+			var nested map[string]interface{}
+			if json.Unmarshal([]byte(trimmed), &nested) == nil {
+				if detail := extractNestedErrorDetailFromMap(nested); detail != "" {
+					return detail
+				}
+			}
+		}
+		return trimmed
+	case map[string]interface{}:
+		return extractNestedErrorDetailFromMap(rv)
+	default:
+		return ""
+	}
+}
+
 func extractUpstreamErrorMessage(statusCode int, body []byte) string {
 	var errPayload struct {
 		Error interface{} `json:"error"`
@@ -647,25 +983,148 @@ func extractUpstreamErrorMessage(statusCode int, body []byte) string {
 		switch v := errPayload.Error.(type) {
 		case string:
 			if strings.TrimSpace(v) != "" {
-				return v
+				return finalizeUpstreamErrorMessage(v)
 			}
 		case map[string]interface{}:
+			baseMsg := ""
 			if msg, ok := v["message"].(string); ok && strings.TrimSpace(msg) != "" {
-				return msg
+				baseMsg = strings.TrimSpace(msg)
+			}
+			providerName := ""
+			rawDetail := ""
+			if meta, ok := v["metadata"].(map[string]interface{}); ok && meta != nil {
+				if pn, ok := meta["provider_name"].(string); ok {
+					providerName = strings.TrimSpace(pn)
+				}
+				if rawVal, exists := meta["raw"]; exists && rawVal != nil {
+					rawDetail = extractNestedRawError(rawVal)
+				}
+			}
+			if baseMsg != "" {
+				combined := baseMsg
+				lowerBase := strings.ToLower(baseMsg)
+				if rawDetail != "" && !strings.EqualFold(rawDetail, baseMsg) && !strings.Contains(lowerBase, strings.ToLower(rawDetail)) {
+					if providerName != "" {
+						combined = fmt.Sprintf("%s — [%s] %s", baseMsg, providerName, rawDetail)
+					} else {
+						combined = fmt.Sprintf("%s — %s", baseMsg, rawDetail)
+					}
+				} else if providerName != "" && !strings.Contains(lowerBase, strings.ToLower(providerName)) {
+					combined = fmt.Sprintf("%s [%s]", baseMsg, providerName)
+				}
+				return finalizeUpstreamErrorMessage(combined)
+			}
+			if rawDetail != "" {
+				if providerName != "" {
+					return finalizeUpstreamErrorMessage(fmt.Sprintf("[%s] %s", providerName, rawDetail))
+				}
+				return finalizeUpstreamErrorMessage(rawDetail)
 			}
 		}
 		if strings.TrimSpace(errPayload.Msg) != "" {
-			return errPayload.Msg
+			return finalizeUpstreamErrorMessage(errPayload.Msg)
 		}
 	}
 	raw := strings.TrimSpace(string(body))
-	if len(raw) > 280 {
-		raw = raw[:280] + "..."
-	}
 	if raw != "" {
-		return raw
+		return finalizeUpstreamErrorMessage(raw)
 	}
 	return http.StatusText(statusCode)
+}
+
+func extractEmbeddedErrorStatus(body []byte) int {
+	var parsed struct {
+		Error interface{} `json:"error"`
+		Code  interface{} `json:"code"`
+	}
+	parseCode := func(v interface{}) int {
+		switch c := v.(type) {
+		case float64:
+			ci := int(c)
+			if ci >= 400 && ci <= 599 {
+				return ci
+			}
+		case int:
+			if c >= 400 && c <= 599 {
+				return c
+			}
+		case string:
+			if ci, err := strconv.Atoi(strings.TrimSpace(c)); err == nil && ci >= 400 && ci <= 599 {
+				return ci
+			}
+		}
+		return 0
+	}
+	if json.Unmarshal(body, &parsed) == nil {
+		if m, ok := parsed.Error.(map[string]interface{}); ok {
+			if code := parseCode(m["code"]); code != 0 {
+				return code
+			}
+			if code := parseCode(m["status"]); code != 0 {
+				return code
+			}
+		}
+		if code := parseCode(parsed.Code); code != 0 {
+			return code
+		}
+	}
+	lower := strings.ToLower(string(body))
+	switch {
+	case strings.Contains(lower, "rate limit") || strings.Contains(lower, "too many requests"):
+		return http.StatusTooManyRequests
+	case isOpenRouterDataPolicyError(lower):
+		return http.StatusNotFound
+	case strings.Contains(lower, "invalid api key") || strings.Contains(lower, "unauthorized"):
+		return http.StatusUnauthorized
+	case strings.Contains(lower, "insufficient credits") || strings.Contains(lower, "payment required"):
+		return http.StatusPaymentRequired
+	default:
+		return http.StatusBadGateway
+	}
+}
+
+func isFatalOpenRouterError(statusCode int, errMsg string) bool {
+	switch statusCode {
+	case http.StatusUnauthorized, http.StatusForbidden, http.StatusPaymentRequired:
+		return true
+	case http.StatusNotFound:
+		return isOpenRouterDataPolicyError(errMsg)
+	default:
+		return false
+	}
+}
+
+func isOpenRouterSystemRoleUnsupported(errMsg string) bool {
+	lower := strings.ToLower(errMsg)
+	return strings.Contains(lower, "developer instruction") ||
+		strings.Contains(lower, "system instruction") ||
+		strings.Contains(lower, "system role") ||
+		strings.Contains(lower, "does not support system")
+}
+
+func isOpenRouterParamUnsupported(errMsg string) bool {
+	lower := strings.ToLower(errMsg)
+	hints := []string{
+		"unsupported parameter",
+		"unrecognized",
+		"reasoning_effort",
+		"reasoning",
+		"top_p",
+		"temperature",
+		"max_tokens",
+	}
+	for _, h := range hints {
+		if strings.Contains(lower, h) {
+			return true
+		}
+	}
+	return false
+}
+
+func isOpenRouterToolOnlyError(lowerErr string) bool {
+	return strings.Contains(lowerErr, "toolcall") ||
+		strings.Contains(lowerErr, "tool_choice") ||
+		(strings.Contains(lowerErr, "tools") && (strings.Contains(lowerErr, "require") || strings.Contains(lowerErr, "must") || strings.Contains(lowerErr, "missing") || strings.Contains(lowerErr, "empty")))
 }
 
 func writeAIErrorJSON(w http.ResponseWriter, status int, msg string, upstream bool) {
@@ -807,19 +1266,27 @@ func (h *AIHandler) FetchModels(w http.ResponseWriter, r *http.Request) {
 	}
 
 	models := make([]AIModelOption, 0, len(parsed.Data))
+	freeCacheModels := make([]cachedOpenRouterFreeModel, 0, 16)
+	seenFreeCache := make(map[string]bool)
 	for _, item := range parsed.Data {
 		id := strings.TrimSpace(item.ID)
 		if id == "" {
 			continue
 		}
 		var itemModality string
+		var itemInModalities []string
 		var itemOutModalities []string
 		if item.Architecture != nil {
 			itemModality = item.Architecture.Modality
+			itemInModalities = item.Architecture.InputModalities
 			itemOutModalities = item.Architecture.OutputModalities
 		}
-		// 過濾純音樂（如 google/lyria-4）、生圖、生影片、向量嵌入等非文字生成模型，避免聊天與結構化 AI 誤選報錯
-		if isNonTextGenerationModel(id, itemModality, itemOutModalities) {
+		// 過濾純音樂（如 google/lyria-4）、生圖、生影片、向量嵌入、實驗別名、審核及僅工具呼叫模型，避免聊天與結構化 AI 誤選報錯
+		if resolved.Provider == "openrouter" {
+			if isUnsupportedOpenRouterChatModel(id, item.Name, itemOutModalities, itemModality, item.SupportedParameters) {
+				continue
+			}
+		} else if isNonTextGenerationModel(id, itemModality, itemOutModalities) {
 			continue
 		}
 		displayName := strings.TrimSpace(item.Name)
@@ -849,6 +1316,7 @@ func (h *AIHandler) FetchModels(w http.ResponseWriter, r *http.Request) {
 			opt.InputModalities = item.Architecture.InputModalities
 			opt.OutputModalities = item.Architecture.OutputModalities
 		}
+		isFreeID := isOpenRouterFreeModel(id)
 		if item.Pricing != nil {
 			pStr, pFree := formatPricePerMillion(item.Pricing.Prompt)
 			cStr, cFree := formatPricePerMillion(item.Pricing.Completion)
@@ -856,10 +1324,10 @@ func (h *AIHandler) FetchModels(w http.ResponseWriter, r *http.Request) {
 				opt.Pricing = &AIModelPricing{
 					PromptPerMillion:     pStr,
 					CompletionPerMillion: cStr,
-					IsFree:               (pFree && cFree) || strings.HasSuffix(strings.ToLower(id), ":free"),
+					IsFree:               (pFree && cFree) || isFreeID,
 				}
 			}
-		} else if strings.HasSuffix(strings.ToLower(id), ":free") {
+		} else if isFreeID {
 			opt.Pricing = &AIModelPricing{
 				PromptPerMillion:     "$0",
 				CompletionPerMillion: "$0",
@@ -868,6 +1336,21 @@ func (h *AIHandler) FetchModels(w http.ResponseWriter, r *http.Request) {
 		}
 
 		models = append(models, opt)
+
+		if resolved.Provider == "openrouter" && isFreeID && !strings.EqualFold(id, "openrouter/free") {
+			lowerID := strings.ToLower(id)
+			if !seenFreeCache[lowerID] {
+				seenFreeCache[lowerID] = true
+				freeCacheModels = append(freeCacheModels, cachedOpenRouterFreeModel{
+					ID:            id,
+					SupportsImage: modelSupportsImageInput(itemModality, itemInModalities),
+				})
+			}
+		}
+	}
+
+	if resolved.Provider == "openrouter" {
+		h.storeOpenRouterFreeModelsCache(resolved.BaseURL, freeCacheModels)
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -883,10 +1366,27 @@ func (h *AIHandler) FetchModels(w http.ResponseWriter, r *http.Request) {
 }
 
 const (
-	aiMaxSubDocDepth   = 4
-	aiMaxSubDocsPerDoc = 30
-	aiMaxContextRunes  = 120000
+	aiMaxSubDocDepth                = 4
+	aiMaxSubDocsPerDoc              = 30
+	aiMaxContextRunes               = 120000
+	aiOpenRouterFreeMaxContextRunes = 48000
+	aiDocTextTruncatedNotice        = "\n\n...[文件上下文過長，已自動節錄前段重點以符合模型上下文限制]"
 )
+
+func truncateAIDocTextForModel(docText, provider, modelID string) string {
+	if docText == "" {
+		return ""
+	}
+	limit := aiMaxContextRunes
+	if strings.EqualFold(strings.TrimSpace(provider), "openrouter") && isOpenRouterFreeModel(modelID) {
+		limit = aiOpenRouterFreeMaxContextRunes
+	}
+	runes := []rune(docText)
+	if len(runes) <= limit {
+		return docText
+	}
+	return string(runes[:limit]) + aiDocTextTruncatedNotice
+}
 
 func extractAITableLines(meta map[string]interface{}) []string {
 	if meta == nil {
@@ -1290,26 +1790,46 @@ func (h *AIHandler) StreamChat(w http.ResponseWriter, r *http.Request) {
 		effectivePrompt = req.Prompt
 	}
 
+	safeDocText := truncateAIDocTextForModel(req.DocText, cfg.Provider, cfg.Model)
 	userContent := effectivePrompt
-	if strings.TrimSpace(req.DocText) != "" {
-		userContent = fmt.Sprintf("【文件標題】：%s\n【文件內容】：\n%s\n\n【使用者指示】：\n%s", req.DocTitle, req.DocText, effectivePrompt)
+	if strings.TrimSpace(safeDocText) != "" {
+		userContent = fmt.Sprintf("【文件標題】：%s\n【文件內容】：\n%s\n\n【使用者指示】：\n%s", req.DocTitle, safeDocText, effectivePrompt)
 	}
 
-	messages := []map[string]interface{}{
-		{"role": "system", "content": systemPrompt},
-	}
+	// 合併歷史與當次提問：若 history 最後一則是 user，與當次 userContent 安全合併以避免連續 user 觸發嚴格對話模板錯誤
+	conversationTurns := make([]normalizedAIChatTurn, 0, len(historyTurns)+1)
 	for _, turn := range historyTurns {
-		messages = append(messages, map[string]interface{}{
-			"role":    turn.Role,
-			"content": buildOpenAICompatibleContent(turn.Text, turn.Images),
+		cp := turn
+		if len(turn.Images) > 0 {
+			cp.Images = append([]parsedAIImage(nil), turn.Images...)
+		}
+		conversationTurns = append(conversationTurns, cp)
+	}
+	if len(conversationTurns) > 0 && conversationTurns[len(conversationTurns)-1].Role == "user" {
+		last := &conversationTurns[len(conversationTurns)-1]
+		if strings.TrimSpace(userContent) != "" {
+			if strings.TrimSpace(last.Text) != "" {
+				last.Text = last.Text + "\n\n" + userContent
+			} else {
+				last.Text = userContent
+			}
+		}
+		if len(currentImages) > 0 {
+			combinedImgs := append(last.Images, currentImages...)
+			if len(combinedImgs) > aiMaxImagesPerMessage {
+				combinedImgs = combinedImgs[len(combinedImgs)-aiMaxImagesPerMessage:]
+			}
+			last.Images = combinedImgs
+		}
+	} else {
+		conversationTurns = append(conversationTurns, normalizedAIChatTurn{
+			Role:   "user",
+			Text:   userContent,
+			Images: currentImages,
 		})
 	}
-	messages = append(messages, map[string]interface{}{
-		"role":    "user",
-		"content": buildOpenAICompatibleContent(userContent, currentImages),
-	})
 
-	client := h.newSafeHTTPClient(60 * time.Second)
+	client := h.newSafeStreamingHTTPClient(60 * time.Second)
 	defer client.CloseIdleConnections()
 
 	// Gemini 原生 Key (非 OpenRouter) 嘗試 Gemini 原生串流端點：
@@ -1317,12 +1837,6 @@ func (h *AIHandler) StreamChat(w http.ResponseWriter, r *http.Request) {
 	isDefaultGeminiOrigin := strings.Contains(strings.ToLower(cfg.BaseURL), "generativelanguage.googleapis.com")
 	hasTestNativeOrigin := h.AllowLocalhostForTest && strings.TrimSpace(h.geminiNativeOriginForTest) != ""
 	if cfg.Provider == "gemini" && strings.HasPrefix(cfg.APIKey, "AIza") {
-		geminiTurns := append([]normalizedAIChatTurn{}, historyTurns...)
-		geminiTurns = append(geminiTurns, normalizedAIChatTurn{
-			Role:   "user",
-			Text:   userContent,
-			Images: currentImages,
-		})
 		cleanModel := strings.TrimPrefix(cfg.Model, "models/")
 		candidateModels := []string{}
 		if cleanModel != "" {
@@ -1336,36 +1850,23 @@ func (h *AIHandler) StreamChat(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		for _, tryModel := range candidateModels {
-			if h.streamGeminiNativeSSE(w, r, flusher, client, cfg.BaseURL, cfg.APIKey, tryModel, systemPrompt, geminiTurns) {
+			if h.streamGeminiNativeSSE(w, r, flusher, client, cfg.BaseURL, cfg.APIKey, tryModel, systemPrompt, conversationTurns) {
 				return
 			}
 		}
 	}
 
 	targetURL := strings.TrimRight(cfg.BaseURL, "/") + "/chat/completions"
-	payload := map[string]interface{}{
-		"model":    cfg.Model,
-		"messages": messages,
-		"stream":   true,
-	}
-	// 依使用者配置注入模型執行參數
-	if cfg.Temperature != nil && *cfg.Temperature >= 0 && *cfg.Temperature <= 2 {
-		payload["temperature"] = *cfg.Temperature
-	}
-	if cfg.MaxTokens != nil && *cfg.MaxTokens > 0 {
-		payload["max_tokens"] = *cfg.MaxTokens
-	}
-	if cfg.TopP != nil && *cfg.TopP > 0 && *cfg.TopP <= 1 {
-		payload["top_p"] = *cfg.TopP
-	}
-	if cfg.ReasoningEffort == "low" || cfg.ReasoningEffort == "medium" || cfg.ReasoningEffort == "high" {
-		if cfg.Provider == "openrouter" {
-			payload["reasoning"] = map[string]string{"effort": cfg.ReasoningEffort}
-		} else {
-			payload["reasoning_effort"] = cfg.ReasoningEffort
-		}
+
+	// 僅對 OpenRouter 免費模型啟動免費韌性管線（同模型 400 自癒 + 跨免費模型備援 + SSE 首包預讀驗證）；
+	// 付費模型與其他供應商維持嚴格單次呼叫與真實錯誤透傳。
+	if cfg.Provider == "openrouter" && isOpenRouterFreeModel(cfg.Model) {
+		h.streamOpenRouterFreeChatWithResilience(w, r, flusher, client, targetURL, cfg, systemPrompt, conversationTurns)
+		return
 	}
 
+	messages := buildOpenAIChatMessages(systemPrompt, conversationTurns, false)
+	payload, _ := buildChatCompletionPayload(cfg, cfg.Model, messages, false)
 	payloadBytes, _ := json.Marshal(payload)
 	apiReq, err := http.NewRequestWithContext(r.Context(), "POST", targetURL, bytes.NewReader(payloadBytes))
 	if err != nil {
@@ -1395,6 +1896,7 @@ func (h *AIHandler) StreamChat(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-AI-Resolved-Model", cfg.Model)
 	w.WriteHeader(http.StatusOK)
 
 	const maxSSELineBytes = 2 * 1024 * 1024 // 單行 SSE 上限 2MB，防惡意無換行大封包耗盡記憶體
@@ -1413,6 +1915,366 @@ func (h *AIHandler) StreamChat(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 	}
+}
+
+func buildOpenAIChatMessages(systemPrompt string, turns []normalizedAIChatTurn, mergeSystemIntoUser bool) []map[string]interface{} {
+	messages := make([]map[string]interface{}, 0, len(turns)+1)
+	pendingSystem := strings.TrimSpace(systemPrompt)
+	if !mergeSystemIntoUser {
+		messages = append(messages, map[string]interface{}{
+			"role":    "system",
+			"content": systemPrompt,
+		})
+		pendingSystem = ""
+	}
+	for _, turn := range turns {
+		text := turn.Text
+		if pendingSystem != "" && turn.Role == "user" {
+			if strings.TrimSpace(text) != "" {
+				text = "【系統指示】\n" + pendingSystem + "\n\n" + text
+			} else {
+				text = "【系統指示】\n" + pendingSystem
+			}
+			pendingSystem = ""
+		}
+		messages = append(messages, map[string]interface{}{
+			"role":    turn.Role,
+			"content": buildOpenAICompatibleContent(text, turn.Images),
+		})
+	}
+	if pendingSystem != "" {
+		messages = append([]map[string]interface{}{
+			{"role": "user", "content": "【系統指示】\n" + pendingSystem},
+		}, messages...)
+	}
+	return messages
+}
+
+func buildChatCompletionPayload(cfg resolvedAIConfig, modelID string, messages []map[string]interface{}, stripOptionalParams bool) (map[string]interface{}, bool) {
+	payload := map[string]interface{}{
+		"model":    modelID,
+		"messages": messages,
+		"stream":   true,
+	}
+	hasOptionalParams := false
+	if !stripOptionalParams {
+		if cfg.Temperature != nil && *cfg.Temperature >= 0 && *cfg.Temperature <= 2 {
+			payload["temperature"] = *cfg.Temperature
+			hasOptionalParams = true
+		}
+		if cfg.MaxTokens != nil && *cfg.MaxTokens > 0 {
+			payload["max_tokens"] = *cfg.MaxTokens
+			hasOptionalParams = true
+		}
+		if cfg.TopP != nil && *cfg.TopP > 0 && *cfg.TopP <= 1 {
+			payload["top_p"] = *cfg.TopP
+			hasOptionalParams = true
+		}
+		if cfg.ReasoningEffort == "low" || cfg.ReasoningEffort == "medium" || cfg.ReasoningEffort == "high" {
+			if cfg.Provider == "openrouter" {
+				payload["reasoning"] = map[string]string{"effort": cfg.ReasoningEffort}
+			} else {
+				payload["reasoning_effort"] = cfg.ReasoningEffort
+			}
+			hasOptionalParams = true
+		}
+	}
+	return payload, hasOptionalParams
+}
+
+func peekFirstMeaningfulSSEEvent(reader *bufio.Reader, maxLineBytes int) (firstLine []byte, firstReadErr error, embeddedErrStatus int, embeddedErrMsg string, isEmptyStream bool) {
+	for {
+		line, readErr := readSSELineLimited(reader, maxLineBytes)
+		if len(line) > 0 {
+			trimmed := bytes.TrimSpace(line)
+			// 忽略空白行與 SSE keepalive 註解行（例如 ": OPENROUTER PROCESSING"）
+			if len(trimmed) > 0 && trimmed[0] != ':' {
+				if bytes.HasPrefix(trimmed, []byte("data:")) {
+					payloadStr := strings.TrimSpace(string(bytes.TrimPrefix(trimmed, []byte("data:"))))
+					if payloadStr == "" {
+						if readErr != nil {
+							return nil, readErr, http.StatusBadGateway, "上游免費模型回傳空串流", true
+						}
+						continue
+					}
+					if payloadStr == "[DONE]" {
+						return nil, nil, http.StatusBadGateway, "上游免費模型未產生任何內容即結束串流 ([DONE])", true
+					}
+					if strings.HasPrefix(payloadStr, "{") && hasTopLevelJSONError([]byte(payloadStr)) {
+						errStatus := extractEmbeddedErrorStatus([]byte(payloadStr))
+						errMsg := extractUpstreamErrorMessage(errStatus, []byte(payloadStr))
+						return nil, nil, errStatus, errMsg, false
+					}
+					return line, readErr, 0, "", false
+				}
+				// 部分代理可能在 HTTP 200 下直接回傳未包 data: 前綴的純 JSON 錯誤物件
+				if bytes.HasPrefix(trimmed, []byte("{")) && hasTopLevelJSONError(trimmed) {
+					errStatus := extractEmbeddedErrorStatus(trimmed)
+					errMsg := extractUpstreamErrorMessage(errStatus, trimmed)
+					return nil, nil, errStatus, errMsg, false
+				}
+			}
+		}
+		if readErr != nil {
+			if readErr == io.EOF {
+				return nil, readErr, http.StatusBadGateway, "上游免費模型回傳空串流 (EOF)", true
+			}
+			return nil, readErr, http.StatusBadGateway, fmt.Sprintf("讀取上游串流首包失敗: %v", readErr), true
+		}
+	}
+}
+
+func hasTopLevelJSONError(raw []byte) bool {
+	var obj map[string]interface{}
+	if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
+		return false
+	}
+	errVal, exists := obj["error"]
+	if !exists || errVal == nil {
+		return false
+	}
+	switch v := errVal.(type) {
+	case string:
+		return strings.TrimSpace(v) != ""
+	case bool:
+		return v
+	case map[string]interface{}:
+		return len(v) > 0
+	default:
+		return true
+	}
+}
+
+func (h *AIHandler) streamOpenRouterFreeChatWithResilience(
+	w http.ResponseWriter,
+	r *http.Request,
+	flusher http.Flusher,
+	client *http.Client,
+	targetURL string,
+	cfg resolvedAIConfig,
+	systemPrompt string,
+	conversationTurns []normalizedAIChatTurn,
+) {
+	const maxSSELineBytes = 2 * 1024 * 1024
+	originalModel := strings.TrimSpace(cfg.Model)
+
+	hasAnyImages := false
+	for _, t := range conversationTurns {
+		if len(t.Images) > 0 {
+			hasAnyImages = true
+			break
+		}
+	}
+
+	candidates := make([]string, 0, openRouterFreeMaxCandidates)
+	scheduled := make(map[string]bool, openRouterFreeMaxCandidates)
+	appendCandidate := func(id string) {
+		trimmed := strings.TrimSpace(id)
+		lower := strings.ToLower(trimmed)
+		if trimmed == "" || scheduled[lower] || len(candidates) >= openRouterFreeMaxCandidates {
+			return
+		}
+		scheduled[lower] = true
+		candidates = append(candidates, trimmed)
+	}
+
+	if isUnsupportedOpenRouterChatModel(originalModel, "", nil, "", nil) {
+		log.Printf("[AI OpenRouter Free] 偵測到不支援對話的免費模型 %q，直接改導至 openrouter/free", originalModel)
+		appendCandidate("openrouter/free")
+	} else {
+		appendCandidate(originalModel)
+		appendCandidate("openrouter/free")
+	}
+
+	cacheExpanded := false
+	expandCacheCandidates := func() {
+		if cacheExpanded || len(candidates) >= openRouterFreeMaxCandidates {
+			return
+		}
+		cacheExpanded = true
+		remaining := openRouterFreeMaxCandidates - len(candidates)
+		if remaining > openRouterFreeMaxCachePicks {
+			remaining = openRouterFreeMaxCachePicks
+		}
+		cached := h.getOrRefreshOpenRouterFreeModels(r.Context(), r, cfg)
+		for _, id := range selectCachedOpenRouterFreeCandidates(cached, scheduled, hasAnyImages, remaining) {
+			appendCandidate(id)
+		}
+	}
+
+	var attemptedSummaries []string
+	lastStatus := http.StatusBadGateway
+	lastErrMsg := "OpenRouter 免費模型暫時無法回應"
+	lastModel := originalModel
+
+	for idx := 0; ; idx++ {
+		if idx >= len(candidates) {
+			expandCacheCandidates()
+			if idx >= len(candidates) {
+				break
+			}
+		}
+
+		activeModel := candidates[idx]
+		lastModel = activeModel
+		mergedSystem := false
+		strippedParams := false
+		modelFailedStatus := 0
+		modelFailedMsg := ""
+
+		for {
+			if r.Context().Err() != nil {
+				return
+			}
+
+			messages := buildOpenAIChatMessages(systemPrompt, conversationTurns, mergedSystem)
+			payload, hasOptionalParams := buildChatCompletionPayload(cfg, activeModel, messages, strippedParams)
+			payloadBytes, _ := json.Marshal(payload)
+
+			apiReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, targetURL, bytes.NewReader(payloadBytes))
+			if err != nil {
+				writeAIErrorJSON(w, http.StatusBadRequest, fmt.Sprintf("建立 AI API 請求失敗: %v", err), false)
+				return
+			}
+			apiReq.Header.Set("Authorization", "Bearer "+cfg.APIKey)
+			apiReq.Header.Set("Content-Type", "application/json")
+			setOpenRouterHeaders(apiReq, r)
+
+			resp, err := client.Do(apiReq)
+			if err != nil {
+				if r.Context().Err() != nil {
+					return
+				}
+				modelFailedStatus = http.StatusBadGateway
+				if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
+					modelFailedStatus = http.StatusGatewayTimeout
+				}
+				modelFailedMsg = fmt.Sprintf("無法連線至 AI 供應商 (%s): %v", cfg.BaseURL, err)
+				break
+			}
+
+			if resp.StatusCode != http.StatusOK {
+				errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 32*1024))
+				_ = resp.Body.Close()
+				statusCode := resp.StatusCode
+				errMsg := extractUpstreamErrorMessage(statusCode, errBody)
+
+				// 明確不可靠換模型解決之錯誤（401 / 403 / 402 / data-policy 404）立即中止並原實回報
+				if isFatalOpenRouterError(statusCode, errMsg) {
+					writeAIErrorJSON(w, statusCode, fmt.Sprintf("AI API 呼叫失敗 (HTTP %d / %s): %s", statusCode, activeModel, errMsg), true)
+					return
+				}
+
+				// 同模型 HTTP 400 自癒重試：system role 不支援或可選參數不支援
+				if statusCode == http.StatusBadRequest {
+					if !mergedSystem && strings.TrimSpace(systemPrompt) != "" && isOpenRouterSystemRoleUnsupported(errMsg) {
+						log.Printf("[AI OpenRouter Free] 模型 %q 不支援 system role，併入首則 user 訊息同模型重試", activeModel)
+						mergedSystem = true
+						continue
+					}
+					if !strippedParams && hasOptionalParams && isOpenRouterParamUnsupported(errMsg) {
+						log.Printf("[AI OpenRouter Free] 模型 %q 不支援部分可選參數，移除可選參數後同模型重試", activeModel)
+						strippedParams = true
+						continue
+					}
+				}
+
+				modelFailedStatus = statusCode
+				modelFailedMsg = errMsg
+				break
+			}
+
+			// HTTP 200：先預讀第一條有意義的 SSE 事件再決定是否寫出 200 標頭
+			reader := bufio.NewReaderSize(resp.Body, 64*1024)
+			firstLine, firstReadErr, embeddedStatus, embeddedMsg, isEmpty := peekFirstMeaningfulSSEEvent(reader, maxSSELineBytes)
+			if isEmpty || embeddedStatus != 0 {
+				_ = resp.Body.Close()
+				statusCode := embeddedStatus
+				if statusCode == 0 {
+					statusCode = http.StatusBadGateway
+				}
+				errMsg := embeddedMsg
+				if errMsg == "" {
+					errMsg = "上游免費模型回傳異常空串流"
+				}
+
+				if isFatalOpenRouterError(statusCode, errMsg) {
+					writeAIErrorJSON(w, statusCode, fmt.Sprintf("AI API 呼叫失敗 (HTTP %d / %s): %s", statusCode, activeModel, errMsg), true)
+					return
+				}
+				if statusCode == http.StatusBadRequest {
+					if !mergedSystem && strings.TrimSpace(systemPrompt) != "" && isOpenRouterSystemRoleUnsupported(errMsg) {
+						log.Printf("[AI OpenRouter Free] 模型 %q (SSE 內嵌 400) 不支援 system role，併入首則 user 訊息同模型重試", activeModel)
+						mergedSystem = true
+						continue
+					}
+					if !strippedParams && hasOptionalParams && isOpenRouterParamUnsupported(errMsg) {
+						log.Printf("[AI OpenRouter Free] 模型 %q (SSE 內嵌 400) 不支援可選參數，移除後同模型重試", activeModel)
+						strippedParams = true
+						continue
+					}
+				}
+
+				modelFailedStatus = statusCode
+				modelFailedMsg = errMsg
+				break
+			}
+
+			// 確認收到有效首包：立即送出 200 SSE 標頭、實際解析模型與備援標記並透傳串流
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.Header().Set("Cache-Control", "no-cache")
+			w.Header().Set("Connection", "keep-alive")
+			w.Header().Set("X-AI-Resolved-Model", activeModel)
+			if !strings.EqualFold(activeModel, originalModel) {
+				w.Header().Set("X-AI-Fallback-From", originalModel)
+			}
+			w.WriteHeader(http.StatusOK)
+
+			if len(firstLine) > 0 {
+				if firstLine[len(firstLine)-1] != '\n' {
+					firstLine = append(firstLine, '\n')
+				}
+				_, _ = w.Write(firstLine)
+				flusher.Flush()
+			}
+
+			if firstReadErr == nil {
+				for {
+					line, readErr := readSSELineLimited(reader, maxSSELineBytes)
+					if len(line) > 0 {
+						trimmed := bytes.TrimSpace(line)
+						if len(trimmed) > 0 && trimmed[0] != ':' {
+							_, _ = w.Write(line)
+							flusher.Flush()
+						}
+					}
+					if readErr != nil {
+						break
+					}
+				}
+			}
+			_ = resp.Body.Close()
+			return
+		}
+
+		if modelFailedStatus != 0 {
+			lastStatus = modelFailedStatus
+			lastErrMsg = modelFailedMsg
+			attemptedSummaries = append(attemptedSummaries, fmt.Sprintf("%s (HTTP %d)", activeModel, modelFailedStatus))
+			log.Printf("[AI OpenRouter Free] 模型 %q 失敗 (HTTP %d): %s，準備嘗試下一個免費備援模型", activeModel, modelFailedStatus, modelFailedMsg)
+		}
+	}
+
+	if len(attemptedSummaries) <= 1 {
+		writeAIErrorJSON(w, lastStatus, fmt.Sprintf("AI API 呼叫失敗 (HTTP %d / %s): %s", lastStatus, lastModel, lastErrMsg), true)
+		return
+	}
+	writeAIErrorJSON(
+		w,
+		lastStatus,
+		fmt.Sprintf("OpenRouter 免費模型備援均失敗 (HTTP %d，已嘗試：%s): %s", lastStatus, strings.Join(attemptedSummaries, " → "), lastErrMsg),
+		true,
+	)
 }
 
 // readSSELineLimited 帶單行位元組上限讀取一行 SSE 資料，避免上游傳送無換行超大封包引發 OOM
@@ -1543,6 +2405,25 @@ func normalizeAIHistoryTurns(history []AIChatHistoryMessage, maxTotalImages int)
 			return nil, err
 		}
 		if content == "" && len(imgs) == 0 {
+			continue
+		}
+		// 合併相鄰同角色訊息（如連續多個 user），杜絕嚴格交替對話模板報錯並維持圖片上限
+		if len(turns) > 0 && turns[len(turns)-1].Role == role {
+			last := &turns[len(turns)-1]
+			if content != "" {
+				if last.Text != "" {
+					last.Text += "\n\n" + content
+				} else {
+					last.Text = content
+				}
+			}
+			if len(imgs) > 0 {
+				combinedImgs := append(last.Images, imgs...)
+				if len(combinedImgs) > aiMaxImagesPerMessage {
+					combinedImgs = combinedImgs[len(combinedImgs)-aiMaxImagesPerMessage:]
+				}
+				last.Images = combinedImgs
+			}
 			continue
 		}
 		turns = append(turns, normalizedAIChatTurn{
@@ -1677,11 +2558,11 @@ func (h *AIHandler) streamGeminiNativeSSE(w http.ResponseWriter, r *http.Request
 		origin = parsedBase.Scheme + "://" + parsedBase.Host + strings.TrimRight(cleanPath, "/")
 	}
 
+	// 透過 HTTP Header x-goog-api-key 傳遞 Gemini API Key（僅於 URL 保留 ?alt=sse），杜絕金鑰殘留於 URL 與代理日誌
 	sseURL := fmt.Sprintf(
-		"%s/v1beta/models/%s:streamGenerateContent?alt=sse&key=%s",
+		"%s/v1beta/models/%s:streamGenerateContent?alt=sse",
 		origin,
 		url.PathEscape(cleanModel),
-		url.QueryEscape(strings.TrimSpace(apiKey)),
 	)
 	if _, err := h.validateExternalAIBaseURL(sseURL); err != nil {
 		return false
@@ -1695,6 +2576,7 @@ func (h *AIHandler) streamGeminiNativeSSE(w http.ResponseWriter, r *http.Request
 		return false
 	}
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("x-goog-api-key", strings.TrimSpace(apiKey))
 
 	resp, err := client.Do(req)
 	if err != nil || resp == nil {

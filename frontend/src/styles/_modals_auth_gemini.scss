@@ -1311,10 +1311,16 @@ body .nraft-settings-layout,
     cursor: pointer;
     padding: 4px 10px;
     border-radius: var(--gm-radius-pill, 9999px);
+    transition: background-color var(--gm-duration-fast, 150ms) ease, color var(--gm-duration-fast, 150ms) ease, opacity var(--gm-duration-fast, 150ms) ease;
 
-    &:hover {
+    &:hover:not(:disabled) {
       background: var(--gm-danger-container);
       color: var(--gm-on-danger-container);
+    }
+
+    &:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
     }
   }
 
@@ -1396,20 +1402,114 @@ body .nraft-settings-layout,
     font-size: 0.86rem;
   }
 
-  .nraft-settings-tag-item {
-    display: flex;
+  .nraft-settings-tag-row {
     align-items: center;
-    gap: 8px;
+    justify-content: space-between;
+  }
+
+  .nraft-settings-tag-trigger {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+    flex: 1 1 auto;
+    padding: 4px 8px 4px 2px;
+    margin: -4px 0 -4px -2px;
+    border: none;
+    border-radius: var(--gm-radius-sm, 8px);
+    background: transparent;
+    color: var(--gm-on-surface);
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+    transition: background-color var(--gm-duration-fast, 150ms) ease, color var(--gm-duration-fast, 150ms) ease;
+
+    &:hover {
+      background: color-mix(in oklab, var(--gm-primary) 7%, transparent);
+
+      .nraft-settings-tag-name {
+        color: var(--gm-primary);
+      }
+    }
+
+    &:focus-visible {
+      outline: 2px solid var(--gm-primary);
+      outline-offset: 2px;
+    }
+  }
+
+  .nraft-settings-tag-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
   }
 
   .nraft-settings-tag-hash {
     color: var(--gm-primary);
     font-weight: 700;
+    flex-shrink: 0;
   }
 
   .nraft-settings-tag-name {
     color: var(--gm-on-surface);
     font-weight: 600;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    transition: color var(--gm-duration-fast, 150ms) ease;
+  }
+
+  .nraft-settings-tag-count {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 9px;
+    border-radius: var(--gm-radius-pill, 9999px);
+    background: var(--gm-surface-container-high);
+    color: var(--gm-on-surface-muted);
+    font-size: 0.74rem;
+    font-weight: 600;
+    line-height: 1.4;
+    flex-shrink: 0;
+
+    &--used {
+      background: color-mix(in oklab, var(--gm-primary) 12%, transparent);
+      color: var(--gm-primary);
+    }
+  }
+
+  .nraft-settings-tag-actions {
+    display: inline-flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+
+  .nraft-settings-tag-confirm-row {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    flex-wrap: wrap;
+    gap: 8px 10px;
+    padding: 6px 10px;
+    border-radius: var(--gm-radius-md, 12px);
+    background: color-mix(in oklab, var(--gm-danger) 8%, var(--gm-surface-container));
+    border: 1px solid color-mix(in oklab, var(--gm-danger) 24%, transparent);
+    max-width: 100%;
+  }
+
+  .nraft-settings-tag-confirm-hint {
+    font-size: 0.8rem;
+    font-weight: 500;
+    color: var(--gm-danger);
+    line-height: 1.4;
+  }
+
+  .nraft-settings-tag-confirm-btn,
+  .nraft-settings-tag-cancel-btn {
+    padding: 5px 12px;
+    font-size: 0.78rem;
   }
 
   // 統計資料

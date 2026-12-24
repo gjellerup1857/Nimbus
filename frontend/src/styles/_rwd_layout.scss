@@ -25,6 +25,12 @@
   }
 }
 
+html,
+body,
+#app {
+  background-color: var(--gm-surface-shell, #F0F4F9);
+}
+
 // 2. 根容器 .nraft-app 響應式佈局
 .nraft-app {
   height: var(--app-viewport-height, 100vh) !important;
@@ -34,6 +40,7 @@
   position: relative;
   display: flex;
   flex-direction: column;
+  background-color: var(--gm-surface-shell, #F0F4F9);
 
   // 手機端視窗適配 (< 768px)
   @include mobile {
@@ -41,7 +48,7 @@
     touch-action: manipulation;
   }
 
-  // 平板端視窗適配 (768px ~ 1023.99px)
+  // 平板端視窗適配 (768px ~ 1023.98px)
   @include tablet {
     -webkit-text-size-adjust: 100%;
   }

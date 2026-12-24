@@ -3,109 +3,56 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="color-scheme" content="light dark" />
+    <meta name="color-scheme" content="only light" />
     <meta name="theme-color" content="#F0F4F9" />
-    <script>
-      (function () {
-        var stored = 'light';
-        try {
-          var raw = localStorage.getItem('nraft_theme');
-          if (raw === 'light' || raw === 'dark' || raw === 'system') {
-            stored = raw;
-          }
-        } catch (e) {}
-        try {
-          var isDark =
-            stored === 'dark' ||
-            (stored === 'system' &&
-              typeof window !== 'undefined' &&
-              typeof window.matchMedia === 'function' &&
-              window.matchMedia('(prefers-color-scheme: dark)').matches);
-          var resolved = isDark ? 'dark' : 'light';
-          var meta = document.querySelector('meta[name="color-scheme"]');
-          if (meta) {
-            meta.setAttribute('content', stored === 'system' ? 'light dark' : resolved);
-          }
-          var themeColorMeta = document.querySelector('meta[name="theme-color"]');
-          if (themeColorMeta) {
-            themeColorMeta.setAttribute('content', isDark ? '#1E1F20' : '#F0F4F9');
-          }
-          var root = document.documentElement;
-          root.setAttribute('data-theme', stored);
-          root.setAttribute('data-resolved-theme', resolved);
-          root.style.colorScheme = resolved;
-          root.classList.toggle('dark-theme', isDark);
-          root.classList.toggle('light-theme', !isDark);
-          if (document.body) {
-            document.body.classList.toggle('dark-theme', isDark);
-            document.body.classList.toggle('light-theme', !isDark);
-          } else if (typeof document.addEventListener === 'function') {
-            document.addEventListener(
-              'DOMContentLoaded',
-              function () {
-                if (document.body) {
-                  var darkNow = document.documentElement.classList.contains('dark-theme');
-                  document.body.classList.toggle('dark-theme', darkNow);
-                  document.body.classList.toggle('light-theme', !darkNow);
-                }
-              },
-              { once: true }
-            );
-          }
-        } catch (e) {}
-      })();
-    </script>
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+    <meta
+      name="description"
+      content="Nraft.do 是一款極速、現代化的個人與團隊知識庫工作空間，整合區塊筆記編輯器、任務日曆、知識圖譜、AI 助理與 MCP 介面。"
+    />
+    <meta property="og:title" content="Nraft.do - 知識庫" />
+    <meta
+      property="og:description"
+      content="Nraft.do 是一款極速、現代化的個人與團隊知識庫工作空間，整合區塊筆記編輯器、任務日曆、知識圖譜、AI 助理與 MCP 介面。"
+    />
+    <meta property="og:type" content="website" />
+    <meta property="og:locale" content="zh_TW" />
+    <meta name="twitter:card" content="summary" />
+    <meta name="twitter:title" content="Nraft.do - 知識庫" />
+    <meta
+      name="twitter:description"
+      content="極速、現代化的個人與團隊知識庫工作空間，整合區塊筆記編輯器、任務日曆、知識圖譜、AI 助理與 MCP 介面。"
+    />
+    <script src="/theme-init.js"></script>
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <link rel="icon" type="image/png" href="/favicon.png" />
     <link rel="shortcut icon" href="/favicon.ico" />
     <link rel="apple-touch-icon" href="/logo.png" />
-    <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
-    <meta http-equiv="Pragma" content="no-cache" />
-    <meta http-equiv="Expires" content="0" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="ard" href="/.well-known/ard.json" />
+    <link rel="ai-catalog" href="/.well-known/ai-catalog.json" />
+    <link rel="alternate" type="text/markdown" title="LLMs Summary" href="/llms.txt" />
     <title>Nraft.do - 知識庫</title>
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link
-      rel="stylesheet"
-      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Noto+Sans+TC:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap"
-    />
-    <!-- Google 官方 Identity Services SDK -->
-    <script src="https://accounts.google.com/gsi/client" async defer></script>
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "SoftwareApplication",
+        "name": "Nraft.do",
+        "applicationCategory": "ProductivityApplication",
+        "operatingSystem": "Web, macOS, Windows, iOS, Android",
+        "inLanguage": ["zh-TW", "en"],
+        "description": "Nraft.do 是一款極速、現代化的個人與團隊知識庫工作空間，整合區塊筆記編輯器、任務日曆、知識圖譜、AI 助理與 MCP 介面。",
+        "url": "https://nraft.do/",
+        "offers": {
+          "@type": "Offer",
+          "price": "0",
+          "priceCurrency": "USD"
+        }
+      }
+    </script>
   </head>
   <body>
-    <script>
-      (function () {
-        try {
-          var isDark = document.documentElement.classList.contains('dark-theme');
-          document.body.classList.toggle('dark-theme', isDark);
-          document.body.classList.toggle('light-theme', !isDark);
-        } catch (e) {}
-      })();
-    </script>
     <div id="app"></div>
-    <script>
-      // 清除所有舊版 Service Worker 與快取，確保永遠載入最新前端資源
-      (function () {
-        try {
-          if ('caches' in window) {
-            caches.keys().then(function (keys) {
-              keys.forEach(function (k) {
-                caches.delete(k);
-              });
-            });
-          }
-          if ('serviceWorker' in navigator) {
-            navigator.serviceWorker.getRegistrations().then(function (regs) {
-              regs.forEach(function (reg) {
-                reg.unregister();
-              });
-            });
-          }
-        } catch (e) {
-          console.warn('[Nraft Cache Cleanup]', e);
-        }
-      })();
-    </script>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

@@ -1,0 +1,124 @@
+{
+  "$schema": "https://modelcontextprotocol.io/schemas/server-card/v1.json",
+  "name": "nraft-mcp-server",
+  "displayName": "Nraft.do Knowledge Base MCP Server",
+  "version": "1.0.0",
+  "protocolVersion": "2024-11-05",
+  "description": "JSON-RPC 2.0 Model Context Protocol (MCP) server exposing authenticated read, search, and document authoring capabilities for Nraft.do personal and team knowledge base workspaces.",
+  "transport": {
+    "type": "streamable-http",
+    "protocol": "jsonrpc-2.0",
+    "endpoint": "/api/v1/mcp",
+    "alternateEndpoint": "/api/mcp"
+  },
+  "authentication": {
+    "type": "http",
+    "scheme": "bearer",
+    "bearerFormat": "JWT"
+  },
+  "capabilities": {
+    "tools": {
+      "listChanged": false
+    }
+  },
+  "tools": [
+    {
+      "name": "list_documents",
+      "description": "List all active documents and titles in the authenticated Nraft.do workspace.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "workspace_id": {
+            "type": "string",
+            "description": "Optional workspace ID (defaults to the workspace bound to the bearer token)."
+          }
+        }
+      }
+    },
+    {
+      "name": "read_document",
+      "description": "Read the full title and structured blocks of a specific Nraft.do document by ID.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "workspace_id": {
+            "type": "string",
+            "description": "Optional workspace ID."
+          },
+          "doc_id": {
+            "type": "string",
+            "description": "Target document ID."
+          }
+        },
+        "required": ["doc_id"]
+      }
+    },
+    {
+      "name": "search_notes",
+      "description": "Full-text search across notes and block contents in the Nraft.do workspace.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "workspace_id": {
+            "type": "string",
+            "description": "Optional workspace ID."
+          },
+          "query": {
+            "type": "string",
+            "description": "Search query keywords."
+          }
+        },
+        "required": ["query"]
+      }
+    },
+    {
+      "name": "create_document",
+      "description": "Create a new Markdown/block document inside the Nraft.do workspace.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "workspace_id": {
+            "type": "string",
+            "description": "Optional workspace ID."
+          },
+          "title": {
+            "type": "string",
+            "description": "Document title."
+          },
+          "content": {
+            "type": "string",
+            "description": "Initial Markdown or plain text body content."
+          }
+        },
+        "required": ["title"]
+      }
+    },
+    {
+      "name": "append_block",
+      "description": "Append a structured block (paragraph, heading, todo, or Markdown snippet) to an existing Nraft.do document.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "workspace_id": {
+            "type": "string",
+            "description": "Optional workspace ID."
+          },
+          "doc_id": {
+            "type": "string",
+            "description": "Target document ID."
+          },
+          "block_type": {
+            "type": "string",
+            "description": "Block type such as paragraph, heading, todo, or code."
+          },
+          "content": {
+            "type": "string",
+            "description": "Text content of the block to append."
+          }
+        },
+        "required": ["doc_id", "content"]
+      }
+    }
+  ],
+  "documentationUrl": "https://nraft.do/llms.txt"
+}

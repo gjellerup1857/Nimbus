@@ -1,5 +1,5 @@
 import { h } from 'preact';
-import { useState, useEffect, useRef } from 'preact/hooks';
+import { useState, useEffect, useMemo, useRef } from 'preact/hooks';
 import { DocSummary, Folder, Document } from '../../types';
 import {
   activeView,
@@ -39,6 +39,8 @@ import {
   getActiveTopLevelDocs,
   isVisibleTrashDoc,
 } from '../../utils/docFilter';
+import { cleanActiveFolders } from '../../utils/folderUtils';
+import { formatRelativeTime as formatSharedRelativeTime } from '../../utils/formatters';
 import { DocThumbnailPreview } from './DocThumbnailPreview';
 import { MobileHomeView } from '../Mobile/MobileHomeView';
 import { FolderIcon } from '../Common/FolderIcon';
@@ -169,7 +171,7 @@ export function FileExplorer({
         movedSubDocIds: res?.movedSubDocIds,
       });
       const targetName = targetNormalized
-        ? folders.find((f) => f.id === targetNormalized)?.name || '資料夾'
+        ? folderNameMap.get(targetNormalized) || '資料夾'
         : '未分類';
       const title = res?.document?.title || existingMeta?.title || '無標題文件';
       toastMessage.value = { text: `已將「${title}」移至「${targetName}」` };
@@ -689,78 +691,131 @@ export function FileExplorer({
 
   // 核心規則：在文件裡面插入的卡片或是頁面，不應出現在「所有文件」中，因為它們是卡片跟頁面，不是獨立文件
   // 同時在常規視圖排除已軟刪除 (deletedAt > 0) 的文件；在垃圾桶視圖僅顯示頂層 deletedAt > 0 的文件
-  const mergedSubDocIds = new Set<string>(knownSubDocIds.value);
-  for (const id of subDocIdSet) mergedSubDocIds.add(id);
+  const mergedSubDocIds = useMemo(() => {
+    const next = new Set<string>(knownSubDocIds.value);
+    for (const id of subDocIdSet) next.add(id);
+    return next;
+  }, [knownSubDocIds.value, subDocIdSet]);
 
-  const trashDocsList = Object.values(docMeta || {})
-    .filter((d) => isVisibleTrashDoc(d, mergedSubDocIds))
-    .sort((a, b) => (b.deletedAt || 0) - (a.deletedAt || 0));
+  const trashDocsList = useMemo(
+    () =>
+      Object.values(docMeta || {})
+        .filter((d) => isVisibleTrashDoc(d, mergedSubDocIds))
+        .sort((a, b) => (b.deletedAt || 0) - (a.deletedAt || 0)),
+    [docMeta, mergedSubDocIds]
+  );
 
-  const docsList = getActiveTopLevelDocs(docMeta, {
-    referencedSubDocIds: mergedSubDocIds,
-    cachedDocs: { ...sharedDocsCache.value, ...docPreviews },
-  });
+  const docsList = useMemo(
+    () =>
+      getActiveTopLevelDocs(docMeta, {
+        referencedSubDocIds: mergedSubDocIds,
+        cachedDocs: { ...sharedDocsCache.value, ...docPreviews },
+      }),
+    [docMeta, mergedSubDocIds, sharedDocsCache.value, docPreviews]
+  );
 
   const isAll = activeFolderIdVal === 'all';
   const isTagFilter = activeFolderIdVal.startsWith('tag:');
   const activeTagName = isTagFilter ? activeFolderIdVal.slice(4) : '';
-  const currentFolder = folders.find((f) => f.id === activeFolderIdVal);
-  const activeFolders = folders.filter((f) => f.id !== 'folder-root' && (!f.deletedAt || f.deletedAt === 0));
-  const nonTaskDocs = docsList.filter((d) => !d.isTask);
-  const starredDocsCount = nonTaskDocs.filter((d) => !!currentStarredMap[d.id]).length;
 
-  // 篩選當前資料夾、收藏或標籤文件
-  let currentDocs = isTrashView
-    ? [...trashDocsList]
-    : nonTaskDocs.filter((d) => {
-        if (onlyStarred && !currentStarredMap[d.id]) return false;
-        if (isAll) return true;
-        if (isTagFilter && activeTagName) {
-          const hasMetaTag = (d.tags || []).includes(activeTagName);
-          const previewDoc = docPreviews[d.id];
-          const hasPreviewTag =
-            (previewDoc?.tags || []).includes(activeTagName) ||
-            (previewDoc?.blocks || []).some((b) => b.content?.includes(`#${activeTagName}`));
-          return hasMetaTag || hasPreviewTag;
-        }
-        if (activeFolderIdVal === 'folder-root') {
-          return !d.folderId || d.folderId === 'folder-root';
-        }
-        return d.folderId === activeFolderIdVal;
-      });
-
-  // 搜尋過濾
-  if (searchQuery.value.trim()) {
-    const q = searchQuery.value.toLowerCase().trim();
-    currentDocs = currentDocs.filter(
-      (d) =>
-        d.title.toLowerCase().includes(q) ||
-        (docPreviews[d.id]?.blocks || []).some((b) => b.content?.toLowerCase().includes(q))
-    );
-  }
-
-  // 排序
-  currentDocs.sort((a, b) => {
-    if (sortBy === 'title') {
-      return a.title.localeCompare(b.title, 'zh-Hant');
+  const folderNameMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const f of folders || []) {
+      if (f?.id) map.set(f.id, f.name);
     }
-    return b.updatedAt - a.updatedAt;
-  });
+    return map;
+  }, [folders]);
+
+  const currentFolder = useMemo(
+    () => (folders || []).find((f) => f.id === activeFolderIdVal),
+    [folders, activeFolderIdVal]
+  );
+  const activeFolders = useMemo(() => cleanActiveFolders(folders), [folders]);
+
+  const nonTaskDocs = useMemo(() => docsList.filter((d) => !d.isTask), [docsList]);
+
+  const folderDocCountMap = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const d of nonTaskDocs) {
+      if (d.folderId) {
+        map.set(d.folderId, (map.get(d.folderId) || 0) + 1);
+      }
+    }
+    return map;
+  }, [nonTaskDocs]);
+
+  const starredDocsCount = useMemo(
+    () => nonTaskDocs.filter((d) => !!currentStarredMap[d.id]).length,
+    [nonTaskDocs, currentStarredMap]
+  );
+
+  const rawSearchQuery = searchQuery.value;
+
+  // 記憶化篩選、搜尋與排序後的文件清單
+  const currentDocs = useMemo(() => {
+    let list = isTrashView
+      ? [...trashDocsList]
+      : nonTaskDocs.filter((d) => {
+          if (onlyStarred && !currentStarredMap[d.id]) return false;
+          if (isAll) return true;
+          if (isTagFilter && activeTagName) {
+            const hasMetaTag = (d.tags || []).includes(activeTagName);
+            const previewDoc = docPreviews[d.id];
+            const hasPreviewTag =
+              (previewDoc?.tags || []).includes(activeTagName) ||
+              (previewDoc?.blocks || []).some((b) => b.content?.includes(`#${activeTagName}`));
+            return hasMetaTag || hasPreviewTag;
+          }
+          if (activeFolderIdVal === 'folder-root') {
+            return !d.folderId || d.folderId === 'folder-root';
+          }
+          return d.folderId === activeFolderIdVal;
+        });
+
+    if (rawSearchQuery.trim()) {
+      const q = rawSearchQuery.toLowerCase().trim();
+      list = list.filter(
+        (d) =>
+          d.title.toLowerCase().includes(q) ||
+          (docPreviews[d.id]?.blocks || []).some((b) => b.content?.toLowerCase().includes(q))
+      );
+    }
+
+    list.sort((a, b) => {
+      if (sortBy === 'title') {
+        return a.title.localeCompare(b.title, 'zh-Hant');
+      }
+      return b.updatedAt - a.updatedAt;
+    });
+    return list;
+  }, [
+    isTrashView,
+    trashDocsList,
+    nonTaskDocs,
+    onlyStarred,
+    currentStarredMap,
+    isAll,
+    isTagFilter,
+    activeTagName,
+    activeFolderIdVal,
+    docPreviews,
+    rawSearchQuery,
+    sortBy,
+  ]);
 
   const getFolderName = (fId?: string) => {
     if (!fId || fId === 'folder-root') return '';
-    const f = folders.find((item) => item.id === fId);
-    return f ? f.name : '';
+    return folderNameMap.get(fId) || '';
   };
 
-  const formatRelativeTime = (ts: number) => {
-    const diff = Math.max(0, Date.now() - ts);
-    const mins = Math.floor(diff / 60000);
-    if (mins < 1) return '剛剛';
-    if (mins < 60) return `${mins} 分鐘前`;
-    const hours = Math.floor(mins / 60);
-    if (hours < 24) return `${hours} 小時前`;
-    const days = Math.floor(hours / 24);
+  // 7 天內複用共用 formatRelativeTime；7 天以上維持「N 天前 / N 個月前 / N 年前」既有文案相容契約
+  const formatExplorerRelativeTime = (ts: number) => {
+    const now = Date.now();
+    const diff = Math.max(0, now - ts);
+    const days = Math.floor(diff / 86_400_000);
+    if (days < 7) {
+      return formatSharedRelativeTime(ts, now) || '剛剛';
+    }
     if (days < 30) return `${days} 天前`;
     if (days < 365) return `${Math.floor(days / 30)} 個月前`;
     return `${Math.floor(days / 365)} 年前`;
@@ -846,6 +901,7 @@ export function FileExplorer({
           <div class="nui-view-header-left">
             {!isMobile.value && !isTrashView && (
               <button
+                type="button"
                 class="nui-add-doc-square-btn nui-add-doc-circle-btn"
                 title="新增文件"
                 aria-label="新增文件"
@@ -924,13 +980,14 @@ export function FileExplorer({
             )}
             {isMobile.value ? (
               <div class="nui-mobile-view-actions">
-                <button class="nui-mobile-plus-pill-btn" title="取得 Nraft Plus" aria-label="取得 Nraft Plus">
+                <button type="button" class="nui-mobile-plus-pill-btn" title="取得 Nraft Plus" aria-label="取得 Nraft Plus">
                   <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
                     <path d="M2 4l3 12h14l3-12-6 7-4-7-4 7-6-7zm3 16h14" />
                   </svg>
                   <span>取得 Nraft Plus</span>
                 </button>
                 <button
+                  type="button"
                   class="nui-mobile-more-btn"
                   title="更多選項"
                   aria-label="更多選項"
@@ -944,6 +1001,7 @@ export function FileExplorer({
               <div class="nui-view-segmented-control" role="tablist" aria-label="視圖模式切換">
                 {/* 網格卡片視圖 */}
                 <button
+                  type="button"
                   class={`seg-btn ${viewMode === 'grid' ? 'active' : ''}`}
                   title="網格視圖"
                   aria-label="網格視圖"
@@ -961,6 +1019,7 @@ export function FileExplorer({
 
                 {/* 看板欄位視圖 */}
                 <button
+                  type="button"
                   class={`seg-btn ${viewMode === 'kanban' ? 'active' : ''}`}
                   title="看板視圖"
                   aria-label="看板視圖"
@@ -976,6 +1035,7 @@ export function FileExplorer({
 
                 {/* 清單列表視圖 */}
                 <button
+                  type="button"
                   class={`seg-btn ${viewMode === 'list' ? 'active' : ''}`}
                   title="列表視圖"
                   aria-label="列表視圖"
@@ -995,6 +1055,7 @@ export function FileExplorer({
 
                 {/* 更多按鈕 (展開 6 群組選單) */}
                 <button
+                  type="button"
                   class={`seg-btn nui-explorer-more-btn ${showMoreMenu ? 'active' : ''}`}
                   title="更多選項"
                   aria-label="更多選項"
@@ -1163,7 +1224,7 @@ export function FileExplorer({
             </button>
 
             {activeFolders.map((folder) => {
-              const fCount = nonTaskDocs.filter((d) => d.folderId === folder.id).length;
+              const fCount = folderDocCountMap.get(folder.id) || 0;
               const isSelectedFolder = !onlyStarred && activeFolderIdVal === folder.id;
               return (
                 <button
@@ -1196,9 +1257,7 @@ export function FileExplorer({
                   : isAll || isTagFilter
                   ? [
                       { id: '', name: '未分類' },
-                      ...folders
-                        .filter((f) => f.id !== 'folder-root' && (!f.deletedAt || f.deletedAt === 0))
-                        .map((f) => ({ id: f.id, name: f.name })),
+                      ...activeFolders.map((f) => ({ id: f.id, name: f.name })),
                     ]
                   : [
                       {
@@ -1321,7 +1380,7 @@ export function FileExplorer({
                               )}
 
                               <div class="nui-kanban-card__meta">
-                                <span>{isTrashView ? '已移至垃圾桶' : `已更新 ${formatRelativeTime(doc.updatedAt)}`}</span>
+                                <span>{isTrashView ? '已移至垃圾桶' : `已更新 ${formatExplorerRelativeTime(doc.updatedAt)}`}</span>
                                 {(doc.tags || []).length > 0 && (
                                   <span class="nui-kanban-card__tag">#{doc.tags![0]}</span>
                                 )}
@@ -1414,7 +1473,7 @@ export function FileExplorer({
                         </span>
                       )}
                       <span class="update-time">
-                        {isTrashView ? '已移至垃圾桶' : `已更新 ${formatRelativeTime(doc.updatedAt)}`}
+                        {isTrashView ? '已移至垃圾桶' : `已更新 ${formatExplorerRelativeTime(doc.updatedAt)}`}
                       </span>
                     </div>
                     {isTrashView && (

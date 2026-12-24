@@ -9,18 +9,28 @@
 // ==============================================================================
 
 :root {
-  // 宣告支援淺色與深色，由系統偏好與明確主題狀態控制原生捲軸／表單控制項配色
-  color-scheme: light dark;
+  // 預設顯式鎖定淺色並升級為 only light（Opt-out 行動瀏覽器 Auto Dark Mode 強制反轉黑底），同時鎖定根畫布外殼色
+  color-scheme: light;
+  color-scheme: only light;
+  background-color: var(--gm-surface-shell, #F0F4F9);
 
   // 獨立拆分 :has() 與標準屬性／類別選擇器，避免不支援 :has() 的舊版 iOS Safari / Android WebView 整條丟棄規則
+  &:has(> head > meta[name="color-scheme"][content="only light"]) {
+    color-scheme: light;
+    color-scheme: only light;
+  }
+
   &:has(> head > meta[name="color-scheme"][content="light"]) {
     color-scheme: light;
+    color-scheme: only light;
   }
 
   &[data-resolved-theme="light"],
   &[data-theme="light"],
   &.light-theme {
     color-scheme: light;
+    color-scheme: only light;
+    background-color: var(--gm-surface-shell, #F0F4F9);
   }
 
   &:has(> head > meta[name="color-scheme"][content="dark"]) {
@@ -31,6 +41,7 @@
   &[data-theme="dark"],
   &.dark-theme {
     color-scheme: dark;
+    background-color: var(--gm-surface-shell, #1E1F20);
   }
 
   // ---------------------------------------------------------------------------
@@ -134,6 +145,7 @@ html[data-theme="dark"],
 html.dark-theme,
 body.dark-theme {
   color-scheme: dark;
+  background-color: var(--gm-surface-shell, #1E1F20);
 
   // Surface 五階
   --gm-surface-shell: #1E1F20;

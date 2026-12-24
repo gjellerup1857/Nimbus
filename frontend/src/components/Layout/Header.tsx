@@ -1,5 +1,6 @@
 import { h } from 'preact';
 import { currentDoc, isSaving, lastSavedAt } from '../../state/docs';
+import { isSafeInlineUrl } from '../../utils/inlineMarkdown';
 import {
   showAISidebar,
   showPublishModal,
@@ -27,7 +28,8 @@ export function Header({ onPublish, onNewDoc }: HeaderProps) {
     return `已儲存於 ${date.getHours()}:${String(date.getMinutes()).padStart(2, '0')}:${String(date.getSeconds()).padStart(2, '0')}`;
   };
 
-  const pubUrl = currentDoc.value?.isPublic ? currentDoc.value?.publicUrl : undefined;
+  const rawPubUrl = currentDoc.value?.isPublic ? currentDoc.value?.publicUrl : undefined;
+  const pubUrl = rawPubUrl && isSafeInlineUrl(rawPubUrl) ? rawPubUrl.trim() : undefined;
   const isDocEmpty = !currentDoc.value;
 
   return (
@@ -60,7 +62,7 @@ export function Header({ onPublish, onNewDoc }: HeaderProps) {
           <a
             href={pubUrl}
             target="_blank"
-            rel="noreferrer"
+            rel="noopener noreferrer"
             class="nraft-header__public-link"
             title={`在瀏覽器新分頁開啟 Cloudflare R2 公開存取頁面:\n${pubUrl}`}
           >

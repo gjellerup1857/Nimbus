@@ -3,25 +3,41 @@ package storage
 import (
 	"encoding/json"
 	"fmt"
-	"hash/fnv"
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
-const fileLockShardCount = 256
+const (
+	fileLockShardCount = 256
+	fnvOffset32        = uint32(2166136261)
+	fnvPrime32         = uint32(16777619)
+)
 
-var fileLockShards [fileLockShardCount]sync.RWMutex
+var (
+	fileLockShards [fileLockShardCount]sync.RWMutex
+	processPID     = os.Getpid()
+	atomicTmpSeq   atomic.Uint64
+)
 
 func getLock(path string) *sync.RWMutex {
-	absPath, err := filepath.Abs(path)
-	if err != nil {
+	var absPath string
+	if filepath.IsAbs(path) {
+		absPath = filepath.Clean(path)
+	} else if resolved, err := filepath.Abs(path); err == nil {
+		absPath = resolved
+	} else {
 		absPath = filepath.Clean(path)
 	}
-	h := fnv.New32a()
-	_, _ = h.Write([]byte(absPath))
-	return &fileLockShards[h.Sum32()%fileLockShardCount]
+
+	h := fnvOffset32
+	for i := 0; i < len(absPath); i++ {
+		h ^= uint32(absPath[i])
+		h *= fnvPrime32
+	}
+	return &fileLockShards[h&(fileLockShardCount-1)]
 }
 
 // WriteJSONAtomic 使用暫存檔與 os.Rename 保證 POSIX 原子寫入
@@ -35,12 +51,13 @@ func WriteJSONAtomic(filePath string, v interface{}) error {
 		return fmt.Errorf("create dir failed: %w", err)
 	}
 
-	data, err := json.MarshalIndent(v, "", "  ")
+	data, err := json.Marshal(v)
 	if err != nil {
 		return fmt.Errorf("marshal json failed: %w", err)
 	}
 
-	tmpFile := fmt.Sprintf("%s.tmp.%d.%d", filePath, os.Getpid(), time.Now().UnixNano())
+	seq := atomicTmpSeq.Add(1)
+	tmpFile := fmt.Sprintf("%s.tmp.%d.%d.%d", filePath, processPID, time.Now().UnixNano(), seq)
 	if err := os.WriteFile(tmpFile, data, 0644); err != nil {
 		return fmt.Errorf("write tmp file failed: %w", err)
 	}
@@ -64,7 +81,8 @@ func WriteFileAtomic(filePath string, data []byte) error {
 		return fmt.Errorf("create dir failed: %w", err)
 	}
 
-	tmpFile := fmt.Sprintf("%s.tmp.%d.%d", filePath, os.Getpid(), time.Now().UnixNano())
+	seq := atomicTmpSeq.Add(1)
+	tmpFile := fmt.Sprintf("%s.tmp.%d.%d.%d", filePath, processPID, time.Now().UnixNano(), seq)
 	if err := os.WriteFile(tmpFile, data, 0644); err != nil {
 		return fmt.Errorf("write tmp file failed: %w", err)
 	}

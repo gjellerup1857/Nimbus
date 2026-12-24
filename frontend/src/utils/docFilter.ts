@@ -133,35 +133,62 @@ export function isVisibleTrashDoc(
 
 /**
  * 透過 docMeta 的 parentDocId 與已快取文件的 blocks.subDocId 雙向 BFS，找出目標文件的所有子孫 SubDoc IDs
+ * 先單趟建立 parentDocId -> childDocIds 鄰接表，並以索引指針取代 queue.shift()，時間複雜度 O(N)
  */
 export function collectDescendantIdsInMeta(
   rootDocId: string,
   docMeta?: Record<string, DocSummary> | null,
-  cachedDocs?: Readonly<Record<string, Document>> | ReadonlyMap<string, Document> | null
+  cachedDocs?: Readonly<Record<string, Document>> | ReadonlyMap<string, Document> | null,
+  maxDescendants = 10000
 ): string[] {
   if (!rootDocId) return [];
+
+  let childrenByParent: Map<string, string[]> | null = null;
+  if (docMeta) {
+    childrenByParent = new Map<string, string[]>();
+    for (const key in docMeta) {
+      if (!Object.prototype.hasOwnProperty.call(docMeta, key)) continue;
+      const summary = docMeta[key];
+      const pid = summary?.parentDocId;
+      const id = summary?.id;
+      if (!pid || !id) continue;
+      let bucket = childrenByParent.get(pid);
+      if (!bucket) {
+        bucket = [];
+        childrenByParent.set(pid, bucket);
+      }
+      bucket.push(id);
+    }
+  }
+
   const visited = new Set<string>([rootDocId]);
   const queue: string[] = [rootDocId];
   const result: string[] = [];
+  let head = 0;
 
-  while (queue.length > 0 && result.length < 500) {
-    const currId = queue.shift()!;
+  while (head < queue.length && result.length < maxDescendants) {
+    const currId = queue[head++];
     const cached = lookupCachedDoc(currId, cachedDocs);
     if (cached?.blocks) {
       for (const subId of extractSubDocIdsFromBlocks(cached.blocks, currId)) {
         if (!visited.has(subId)) {
           visited.add(subId);
           result.push(subId);
+          if (result.length >= maxDescendants) break;
           queue.push(subId);
         }
       }
     }
-    if (docMeta) {
-      for (const summary of Object.values(docMeta)) {
-        if (summary?.id && summary.parentDocId === currId && !visited.has(summary.id)) {
-          visited.add(summary.id);
-          result.push(summary.id);
-          queue.push(summary.id);
+    if (result.length >= maxDescendants) break;
+    const metaChildren = childrenByParent?.get(currId);
+    if (metaChildren) {
+      for (let i = 0; i < metaChildren.length; i++) {
+        const childId = metaChildren[i];
+        if (!visited.has(childId)) {
+          visited.add(childId);
+          result.push(childId);
+          if (result.length >= maxDescendants) break;
+          queue.push(childId);
         }
       }
     }

@@ -1,7 +1,6 @@
 package handler
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -10,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"nraft.do/backend/internal/auth"
@@ -231,7 +231,7 @@ func (h *MCPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		wsRole, userEmail, _ := GetWorkspaceUserRole(h.DataDir, userID, wsID)
+		wsRole, userEmail, _ := getWorkspaceUserRoleCached(h.DataDir, userID, wsID)
 		if wsRole != "owner" && wsRole != "editor" && wsRole != "viewer" {
 			writeMCPRPCError(w, http.StatusForbidden, req.ID, -32003, "Forbidden: no access to target workspace")
 			return
@@ -244,27 +244,44 @@ func (h *MCPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		switch callParams.Name {
 		case "list_documents":
 			rUnlock := rLockWorkspace(h.DataDir, wsID)
-			files, _ := os.ReadDir(docsDir)
+			cachedMeta, metaErr := readMetaCached(h.DataDir, wsID)
 			var list []map[string]interface{}
-			for _, f := range files {
-				if f.IsDir() || !strings.HasSuffix(f.Name(), ".json") {
-					continue
-				}
-				dID := strings.TrimSuffix(f.Name(), ".json")
-				if !isSafeDocID(dID) {
-					continue
-				}
-				var doc model.Document
-				if err := storage.ReadJSON(filepath.Join(docsDir, f.Name()), &doc); err == nil {
-					if doc.DeletedAt > 0 {
+			if metaErr == nil && cachedMeta != nil && len(cachedMeta.meta.DocMeta) > 0 {
+				list = make([]map[string]interface{}, 0, len(cachedMeta.meta.DocMeta))
+				for dID, summary := range cachedMeta.meta.DocMeta {
+					if !isSafeDocID(dID) || summary.DeletedAt > 0 {
 						continue
 					}
 					list = append(list, map[string]interface{}{
-						"id":        doc.ID,
-						"title":     doc.Title,
-						"updatedAt": doc.UpdatedAt,
-						"isPublic":  doc.IsPublic,
+						"id":        dID,
+						"title":     summary.Title,
+						"updatedAt": summary.UpdatedAt,
+						"isPublic":  summary.IsPublic,
 					})
+				}
+			} else {
+				// 僅當工作區尚無 meta.DocMeta 索引時優雅回退掃描磁碟
+				files, _ := os.ReadDir(docsDir)
+				for _, f := range files {
+					if f.IsDir() || !strings.HasSuffix(f.Name(), ".json") {
+						continue
+					}
+					dID := strings.TrimSuffix(f.Name(), ".json")
+					if !isSafeDocID(dID) {
+						continue
+					}
+					var doc model.Document
+					if err := storage.ReadJSON(filepath.Join(docsDir, f.Name()), &doc); err == nil {
+						if doc.DeletedAt > 0 {
+							continue
+						}
+						list = append(list, map[string]interface{}{
+							"id":        doc.ID,
+							"title":     doc.Title,
+							"updatedAt": doc.UpdatedAt,
+							"isPublic":  doc.IsPublic,
+						})
+					}
 				}
 			}
 			rUnlock()
@@ -310,6 +327,10 @@ func (h *MCPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				})
 				return
 			}
+			// 對唯讀成員脫敏文件協作者個資
+			if wsRole == "viewer" {
+				doc.Collaborators = nil
+			}
 			docBytes, _ := json.MarshalIndent(doc, "", "  ")
 			_ = json.NewEncoder(w).Encode(JSONRPCResponse{
 				JSONRPC: "2.0",
@@ -351,6 +372,7 @@ func (h *MCPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				CollaborationMode: "collaborators_edit",
 				CreatedAt:         nowMs,
 				UpdatedAt:         nowMs,
+				Revision:          1,
 				Blocks: []model.Block{
 					{
 						ID:      blkID,
@@ -366,6 +388,7 @@ func (h *MCPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				writeMCPRPCError(w, http.StatusInternalServerError, req.ID, -32603, "Failed to persist document")
 				return
 			}
+			registerDocLocation(h.DataDir, wsID, docID)
 
 			var meta model.WorkspaceMeta
 			_ = storage.ReadJSON(metaPath, &meta)
@@ -378,30 +401,15 @@ func (h *MCPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if meta.DocMeta == nil {
 				meta.DocMeta = make(map[string]model.DocSummary)
 			}
-			meta.DocMeta[docID] = model.DocSummary{
-				ID:                docID,
-				FolderID:          "",
-				Title:             title,
-				OwnerEmail:        ownerEmail,
-				CollaborationMode: newDoc.CollaborationMode,
-				CreatedAt:         nowMs,
-				UpdatedAt:         nowMs,
-				Excerpt:           extractDocPlainExcerpt(newDoc.Blocks),
-			}
+			meta.DocMeta[docID] = docSummaryFromDocument(&newDoc, extractDocPlainExcerpt(newDoc.Blocks))
 			meta.UpdatedAt = nowMs
-			_ = storage.WriteJSONAtomic(metaPath, meta)
+			_ = writeWorkspaceMetaAtomic(h.DataDir, wsID, meta)
 			syncDocToIndex(h.DataDir, wsID, newDoc, ownerEmail)
 			wUnlock()
 
 			if h.R2Publisher != nil && ownerEmail != "" {
-				r2Pub := h.R2Publisher
-				docSnap := newDoc
-				dispatchR2Job(h.R2Queue, "doc:"+wsID+":"+docID, func(ctx context.Context) error {
-					err := r2Pub.SyncWorkspaceDoc(ctx, ownerEmail, wsID, "", docID, docSnap)
-					logR2SyncErr("SyncWorkspaceDoc", wsID, docID, err)
-					return err
-				})
-				dispatchWorkspaceMetaR2Sync(h.R2Queue, r2Pub, h.DataDir, wsID, ownerEmail)
+				dispatchDocR2Sync(h.R2Queue, h.R2Publisher, ownerEmail, wsID, newDoc)
+				dispatchWorkspaceMetaR2Sync(h.R2Queue, h.R2Publisher, h.DataDir, wsID, ownerEmail)
 			}
 
 			_ = json.NewEncoder(w).Encode(JSONRPCResponse{
@@ -416,38 +424,81 @@ func (h *MCPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 		case "search_notes":
 			query, _ := callParams.Arguments["query"].(string)
+			query = strings.TrimSpace(query)
+			if query == "" {
+				writeMCPRPCError(w, http.StatusBadRequest, req.ID, -32602, "query is required")
+				return
+			}
 			queryLower := strings.ToLower(query)
 
 			rUnlock := rLockWorkspace(h.DataDir, wsID)
-			files, _ := os.ReadDir(docsDir)
 			var matched []map[string]interface{}
-			for _, f := range files {
-				if f.IsDir() || !strings.HasSuffix(f.Name(), ".json") {
-					continue
-				}
-				dID := strings.TrimSuffix(f.Name(), ".json")
-				if !isSafeDocID(dID) {
-					continue
-				}
-				var doc model.Document
-				if err := storage.ReadJSON(filepath.Join(docsDir, f.Name()), &doc); err == nil {
-					if doc.DeletedAt > 0 {
-						continue
-					}
-					hit := strings.Contains(strings.ToLower(doc.Title), queryLower)
-					if !hit {
-						for _, blk := range doc.Blocks {
-							if strings.Contains(strings.ToLower(blk.Content), queryLower) {
-								hit = true
-								break
+			seenMatched := make(map[string]bool)
+
+			usedFTS := false
+			if utf8.RuneCountInString(query) >= 3 {
+				if idx, err := storage.GetWorkspaceIndex(h.DataDir, wsID); err == nil {
+					if ftsIDs, ok, ftsErr := idx.SearchDocsFTS(query, 200); ftsErr == nil && ok {
+						usedFTS = true
+						cachedMeta, _ := readMetaCached(h.DataDir, wsID)
+						for _, dID := range ftsIDs {
+							if !isSafeDocID(dID) || seenMatched[dID] {
+								continue
+							}
+							if cachedMeta != nil {
+								if s, ok := cachedMeta.meta.DocMeta[dID]; ok && s.DeletedAt == 0 {
+									seenMatched[dID] = true
+									matched = append(matched, map[string]interface{}{
+										"id":    dID,
+										"title": s.Title,
+									})
+									continue
+								}
+							}
+							var doc model.Document
+							if storage.ReadJSON(filepath.Join(docsDir, dID+".json"), &doc) == nil && doc.DeletedAt == 0 {
+								seenMatched[dID] = true
+								matched = append(matched, map[string]interface{}{
+									"id":    doc.ID,
+									"title": doc.Title,
+								})
 							}
 						}
 					}
-					if hit {
-						matched = append(matched, map[string]interface{}{
-							"id":    doc.ID,
-							"title": doc.Title,
-						})
+				}
+			}
+
+			if !usedFTS {
+				files, _ := os.ReadDir(docsDir)
+				for _, f := range files {
+					if f.IsDir() || !strings.HasSuffix(f.Name(), ".json") {
+						continue
+					}
+					dID := strings.TrimSuffix(f.Name(), ".json")
+					if !isSafeDocID(dID) || seenMatched[dID] {
+						continue
+					}
+					var doc model.Document
+					if err := storage.ReadJSON(filepath.Join(docsDir, f.Name()), &doc); err == nil {
+						if doc.DeletedAt > 0 {
+							continue
+						}
+						hit := strings.Contains(strings.ToLower(doc.Title), queryLower)
+						if !hit {
+							for _, blk := range doc.Blocks {
+								if strings.Contains(strings.ToLower(blk.Content), queryLower) {
+									hit = true
+									break
+								}
+							}
+						}
+						if hit {
+							seenMatched[dID] = true
+							matched = append(matched, map[string]interface{}{
+								"id":    doc.ID,
+								"title": doc.Title,
+							})
+						}
 					}
 				}
 			}

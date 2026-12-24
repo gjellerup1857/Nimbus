@@ -49,31 +49,16 @@ func (h *WorkspaceHandler) loadUsers() (map[string]model.User, error) {
 }
 
 func (h *WorkspaceHandler) findUserByID(userID string) (*model.User, string, error) {
-	users, _ := h.loadUsers()
-	if users == nil {
-		users = make(map[string]model.User)
-	}
-	for email, u := range users {
-		if u.ID == userID {
-			userCopy := u
-			return &userCopy, email, nil
-		}
-	}
-	// 若伺服器清理後舊 JWT 仍有效，自動透過 ResolveUserByID 恢復
 	u, email := ResolveUserByID(h.DataDir, userID)
 	return u, email, nil
 }
 
 func writeWorkspaceErrorJSON(w http.ResponseWriter, status int, msg string) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(map[string]string{
-		"error": msg,
-	})
+	writeErr(w, status, msg)
 }
 
 // resolveUserDefaultWorkspaceID 權威解析帳號「登入默認根工作區」ID，供 Auth、ListWorkspaces 與 DeleteWorkspace 單一來源共用。
-// 全程僅唯讀檢視 user 與原子寫入之 meta.json（不加工作區鎖），可安全於鎖內或鎖外呼叫，絕不發生死鎖。
+// 全程僅唯讀檢視 user 與 MetaCache（不加工作區鎖），可安全於鎖內或鎖外呼叫，絕不發生死鎖。
 func resolveUserDefaultWorkspaceID(dataDir string, user *model.User, userEmail string) string {
 	if user == nil {
 		return ""
@@ -91,16 +76,12 @@ func resolveUserDefaultWorkspaceID(dataDir string, user *model.User, userEmail s
 				return candDefault
 			}
 		}
-		metaPath := filepath.Join(dataDir, "workspaces", candDefault, "meta.json")
-		var meta model.WorkspaceMeta
-		if storage.ReadJSON(metaPath, &meta) == nil && normEmail != "" {
-			if strings.EqualFold(strings.TrimSpace(meta.OwnerEmail), normEmail) {
+		if cached, err := readMetaCached(dataDir, candDefault); err == nil && cached != nil && normEmail != "" {
+			if cached.ownerLower == normEmail {
 				return candDefault
 			}
-			for _, m := range meta.Members {
-				if strings.EqualFold(strings.TrimSpace(m.Email), normEmail) {
-					return candDefault
-				}
+			if _, isMember := cached.memberRoles[normEmail]; isMember {
+				return candDefault
 			}
 		}
 	}
@@ -115,25 +96,18 @@ func resolveUserDefaultWorkspaceID(dataDir string, user *model.User, userEmail s
 		if firstValid == "" {
 			firstValid = wsID
 		}
-		metaPath := filepath.Join(dataDir, "workspaces", wsID, "meta.json")
-		var meta model.WorkspaceMeta
-		if err := storage.ReadJSON(metaPath, &meta); err != nil {
-			// 目錄尚未建立 meta.json 時，視為該使用者自身清單中的工作區
+		cached, err := readMetaCached(dataDir, wsID)
+		if err != nil || cached == nil {
 			return wsID
 		}
-		ownerLower := strings.ToLower(strings.TrimSpace(meta.OwnerEmail))
-		if ownerLower == "" || isOrphanLocalEmail(ownerLower) {
+		if cached.ownerLower == "" || isOrphanLocalEmail(cached.ownerLower) {
 			return wsID
 		}
-		if normEmail != "" && strings.EqualFold(ownerLower, normEmail) {
+		if normEmail != "" && cached.ownerLower == normEmail {
 			return wsID
 		}
-		if normEmail != "" {
-			for _, m := range meta.Members {
-				if m.Role == "owner" && strings.EqualFold(strings.TrimSpace(m.Email), normEmail) {
-					return wsID
-				}
-			}
+		if normEmail != "" && cached.memberRoles[normEmail] == "owner" {
+			return wsID
 		}
 	}
 
@@ -145,68 +119,49 @@ func resolveUserDefaultWorkspaceID(dataDir string, user *model.User, userEmail s
 func (h *WorkspaceHandler) ListWorkspaces(w http.ResponseWriter, r *http.Request) {
 	userID := auth.GetUserID(r)
 	if userID == "" {
-		http.Error(w, `{"error":"Unauthorized"}`, http.StatusUnauthorized)
+		writeErr(w, http.StatusUnauthorized, "Unauthorized")
 		return
 	}
 
 	user, userEmail, err := h.findUserByID(userID)
 	if err != nil || user == nil {
-		http.Error(w, `{"error":"User not found"}`, http.StatusNotFound)
+		writeErr(w, http.StatusNotFound, "User not found")
 		return
 	}
 	userEmail = strings.ToLower(strings.TrimSpace(userEmail))
 	defaultWsID := resolveUserDefaultWorkspaceID(h.DataDir, user, userEmail)
 
-	// 收集候選工作區 ID (包含 user.Workspaces 以及所有受邀的工作區)
+	// 收集候選工作區 ID（先收錄 user.Workspaces，再透過目錄快取檢視其餘工作區）
 	candidateIDs := make([]string, 0, len(user.Workspaces))
-	seenCandidate := make(map[string]bool)
+	seenCandidate := make(map[string]bool, len(user.Workspaces))
+	userOwnedSet := make(map[string]bool, len(user.Workspaces))
 	for _, wsID := range user.Workspaces {
 		if wsID != "" && isSafeDocID(wsID) && !seenCandidate[wsID] {
+			seenCandidate[wsID] = true
+			userOwnedSet[wsID] = true
+			candidateIDs = append(candidateIDs, wsID)
+		}
+	}
+
+	for _, wsID := range listWorkspaceIDsCached(h.DataDir) {
+		if !seenCandidate[wsID] {
 			seenCandidate[wsID] = true
 			candidateIDs = append(candidateIDs, wsID)
 		}
 	}
 
-	// 掃描磁碟上的 workspaces 目錄，若該信箱在某個工作區的 Members 或單篇文檔 Collaborators 中，自動納入
-	wsBaseDir := filepath.Join(h.DataDir, "workspaces")
-	if entries, err := os.ReadDir(wsBaseDir); err == nil {
-		for _, entry := range entries {
-			if entry.IsDir() && isSafeDocID(entry.Name()) && !seenCandidate[entry.Name()] {
-				wsID := entry.Name()
-				role, _, meta := GetWorkspaceUserRole(h.DataDir, userID, wsID)
-				if role != "" {
-					seenCandidate[wsID] = true
-					candidateIDs = append(candidateIDs, wsID)
-				} else {
-					_, hasSharedDoc := FilterMetaForUser(h.DataDir, wsID, "", userEmail, meta)
-					if hasSharedDoc {
-						seenCandidate[wsID] = true
-						candidateIDs = append(candidateIDs, wsID)
-					}
-				}
-			}
-		}
-	}
-
 	var items []model.WorkspaceItem
-	seen := make(map[string]bool)
 
 	for _, wsID := range candidateIDs {
-		if wsID == "" || seen[wsID] {
-			continue
-		}
-		seen[wsID] = true
+		wsRole, _, cached := getWorkspaceUserRoleCached(h.DataDir, userID, wsID)
 
-		metaPath := filepath.Join(h.DataDir, "workspaces", wsID, "meta.json")
-		var meta model.WorkspaceMeta
-		rUnlock := rLockWorkspace(h.DataDir, wsID)
-		readErr := storage.ReadJSON(metaPath, &meta)
-		rUnlock()
-		if readErr != nil {
-			// 僅當該 wsID 確實屬於當前用戶時才自動建立（受全域工作區寫鎖保護）
+		// 若該工作區屬於當前用戶清單但磁碟尚無 meta.json，僅對此類工作區持鎖初始化
+		if cached == nil && userOwnedSet[wsID] {
 			wUnlock := lockWorkspace(h.DataDir, wsID)
-			if err := storage.ReadJSON(metaPath, &meta); err != nil {
-				meta = model.WorkspaceMeta{
+			metaPath := filepath.Join(h.DataDir, "workspaces", wsID, "meta.json")
+			var freshMeta model.WorkspaceMeta
+			if storage.ReadJSON(metaPath, &freshMeta) != nil {
+				freshMeta = model.WorkspaceMeta{
 					WorkspaceID: wsID,
 					Name:        "個人空間",
 					Type:        "personal",
@@ -222,38 +177,41 @@ func (h *WorkspaceHandler) ListWorkspaces(w http.ResponseWriter, r *http.Request
 					Folders: []model.Folder{},
 					DocMeta: make(map[string]model.DocSummary),
 				}
-				_ = storage.WriteJSONAtomic(metaPath, meta)
+				_ = writeWorkspaceMetaAtomic(h.DataDir, wsID, freshMeta)
+				invalidateWorkspaceDirCache(h.DataDir)
 			}
 			wUnlock()
+			wsRole, _, cached = getWorkspaceUserRoleCached(h.DataDir, userID, wsID)
+		}
+		if cached == nil {
+			continue
 		}
 
 		// 嚴格驗證當前登入信箱是否擁有此空間的檢視或編輯權限
-		wsRole, _, _ := GetWorkspaceUserRole(h.DataDir, userID, wsID)
 		isExternalDocCollab := false
 		if wsRole == "" {
-			_, hasSharedDoc := FilterMetaForUser(h.DataDir, wsID, "", userEmail, meta)
-			if !hasSharedDoc {
-				// 當前信箱對此工作區與其下所有文章均無任何檢視或編輯權限，嚴格隱藏
+			if !cached.hasAnyExplicitlySharedDoc(h.DataDir, wsID, userEmail) {
 				continue
 			}
 			isExternalDocCollab = true
 			wsRole = "viewer"
 		}
 
-		wsType := meta.Type
+		wsType := cached.meta.Type
 		if wsType == "" {
 			wsType = "personal"
 		}
 
-		itemMembers := meta.Members
-		itemMemberCount := len(meta.Members)
-		if isExternalDocCollab {
-			// 單篇外部協作者禁止窺視工作區全體成員清單與人數
-			itemMembers = nil
-			itemMemberCount = 0
+		var itemMembers []model.WorkspaceMember
+		itemMemberCount := 0
+		if !isExternalDocCollab {
+			itemMemberCount = len(cached.meta.Members)
+			if itemMemberCount > 0 {
+				itemMembers = append([]model.WorkspaceMember(nil), cached.meta.Members...)
+			}
 		}
 
-		itemName := strings.TrimSpace(meta.Name)
+		itemName := strings.TrimSpace(cached.meta.Name)
 		if itemName == "" {
 			itemName = "個人空間"
 		}
@@ -262,7 +220,7 @@ func (h *WorkspaceHandler) ListWorkspaces(w http.ResponseWriter, r *http.Request
 			ID:          wsID,
 			Name:        itemName,
 			Type:        wsType,
-			OwnerEmail:  meta.OwnerEmail,
+			OwnerEmail:  cached.meta.OwnerEmail,
 			Role:        wsRole,
 			IsDefault:   wsID == defaultWsID,
 			MemberCount: itemMemberCount,
@@ -270,11 +228,7 @@ func (h *WorkspaceHandler) ListWorkspaces(w http.ResponseWriter, r *http.Request
 		})
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]interface{}{
-		"code": 0,
-		"data": items,
-	})
+	writeOK(w, items)
 }
 
 var errWorkspaceUserNotFound = errors.New("user not found")
@@ -283,35 +237,19 @@ var errWorkspaceUserNotFound = errors.New("user not found")
 func (h *WorkspaceHandler) CreateWorkspace(w http.ResponseWriter, r *http.Request) {
 	userID := auth.GetUserID(r)
 	if userID == "" {
-		http.Error(w, `{"error":"Unauthorized"}`, http.StatusUnauthorized)
+		writeErr(w, http.StatusUnauthorized, "Unauthorized")
 		return
 	}
 
 	var req CreateWorkspaceReq
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
-		http.Error(w, `{"error":"Invalid request payload"}`, http.StatusBadRequest)
+	if err := decodeJSON(w, r, 1<<20, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "Invalid request payload")
 		return
 	}
 
-	usersSnapshot, err := h.loadUsers()
-	if err != nil {
-		http.Error(w, `{"error":"Failed to load users"}`, http.StatusInternalServerError)
-		return
-	}
-
-	var userEmail string
-	var currentUser *model.User
-	for emailKey, u := range usersSnapshot {
-		if u.ID == userID {
-			userEmail = emailKey
-			uCopy := u
-			currentUser = &uCopy
-			break
-		}
-	}
-
+	currentUser, userEmail := ResolveUserByID(h.DataDir, userID)
 	if currentUser == nil {
-		http.Error(w, `{"error":"User not found"}`, http.StatusNotFound)
+		writeErr(w, http.StatusNotFound, "User not found")
 		return
 	}
 
@@ -346,11 +284,10 @@ func (h *WorkspaceHandler) CreateWorkspace(w http.ResponseWriter, r *http.Reques
 		UpdatedAt: now,
 	}
 
-	metaPath := filepath.Join(h.DataDir, "workspaces", newWsID, "meta.json")
 	wUnlock := lockWorkspace(h.DataDir, newWsID)
-	if err := storage.WriteJSONAtomic(metaPath, meta); err != nil {
+	if err := writeWorkspaceMetaAtomic(h.DataDir, newWsID, meta); err != nil {
 		wUnlock()
-		http.Error(w, `{"error":"Failed to create workspace meta"}`, http.StatusInternalServerError)
+		writeErr(w, http.StatusInternalServerError, "Failed to create workspace meta")
 		return
 	}
 
@@ -362,10 +299,11 @@ func (h *WorkspaceHandler) CreateWorkspace(w http.ResponseWriter, r *http.Reques
 		Backlinks: make(map[string][]string),
 	})
 	wUnlock()
+	invalidateWorkspaceDirCache(h.DataDir)
 
 	// 以單一持鎖原子交易將新工作區加入使用者清單，防併發 Lost Update
 	var updatedUser model.User
-	err = updateUsersLocked(h.DataDir, h.R2Publisher, func(users map[string]model.User) (bool, error) {
+	err := updateUsersLocked(h.DataDir, h.R2Publisher, func(users map[string]model.User) (bool, error) {
 		for emailKey, u := range users {
 			if u.ID == userID {
 				hasWs := false
@@ -387,13 +325,14 @@ func (h *WorkspaceHandler) CreateWorkspace(w http.ResponseWriter, r *http.Reques
 		return false, errWorkspaceUserNotFound
 	})
 	if errors.Is(err, errWorkspaceUserNotFound) {
-		http.Error(w, `{"error":"User not found"}`, http.StatusNotFound)
+		writeErr(w, http.StatusNotFound, "User not found")
 		return
 	}
 	if err != nil {
-		http.Error(w, `{"error":"Failed to update user workspaces"}`, http.StatusInternalServerError)
+		writeErr(w, http.StatusInternalServerError, "Failed to update user workspaces")
 		return
 	}
+	invalidateUserCache(h.DataDir)
 
 	// 同步新工作區與初始資料夾至 Cloudflare R2 用戶專屬目錄（使用不含密碼雜湊的 PublicUser）
 	if h.R2Publisher != nil {
@@ -550,7 +489,7 @@ func (h *WorkspaceHandler) InviteMember(w http.ResponseWriter, r *http.Request) 
 	// 空間自動標註為 team 多人工作區
 	meta.Type = "team"
 	meta.UpdatedAt = nowMs
-	_ = storage.WriteJSONAtomic(metaPath, meta)
+	_ = writeWorkspaceMetaAtomic(h.DataDir, wsID, meta)
 	ownerEmail := meta.OwnerEmail
 	wUnlock()
 
@@ -576,6 +515,7 @@ func (h *WorkspaceHandler) InviteMember(w http.ResponseWriter, r *http.Request) 
 		}
 		return false, nil
 	})
+	invalidateUserCache(h.DataDir)
 
 	appBaseURL := "https://nraft-docs-rebecca.fly.dev"
 	if h.Mailer != nil && h.Mailer.AppBaseURL != "" {
@@ -601,19 +541,16 @@ func (h *WorkspaceHandler) InviteMember(w http.ResponseWriter, r *http.Request) 
 
 	errMsg := ""
 	if sendErr != nil {
-		errMsg = sendErr.Error()
+		log.Printf("[InviteMember Mail Warning] ws=%s invitee=%s err=%v", wsID, inviteEmail, sendErr)
+		errMsg = "邀請郵件發送失敗，請改用邀請連結或稍後重試"
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]interface{}{
-		"code": 0,
-		"data": map[string]interface{}{
-			"members":      meta.Members,
-			"magicLink":    magicLink,
-			"requiresAuth": targetUserExists,
-			"emailSent":    emailSent,
-			"error":        errMsg,
-		},
+	writeOK(w, map[string]interface{}{
+		"members":      meta.Members,
+		"magicLink":    magicLink,
+		"requiresAuth": targetUserExists,
+		"emailSent":    emailSent,
+		"error":        errMsg,
 	})
 }
 
@@ -823,7 +760,8 @@ func (h *WorkspaceHandler) AcceptInvite(w http.ResponseWriter, r *http.Request) 
 	meta.RevokedInviteTokens[inviteID] = nowMs
 
 	meta.UpdatedAt = nowMs
-	_ = storage.WriteJSONAtomic(metaPath, meta)
+	_ = writeWorkspaceMetaAtomic(h.DataDir, wsID, meta)
+	invalidateUserCache(h.DataDir)
 	ownerEmail := meta.OwnerEmail
 	wsName := meta.Name
 	wUnlock()
@@ -870,20 +808,15 @@ func (h *WorkspaceHandler) GetMembers(w http.ResponseWriter, r *http.Request) {
 	}
 
 	rUnlock := rLockWorkspace(h.DataDir, wsID)
-	metaPath := filepath.Join(h.DataDir, "workspaces", wsID, "meta.json")
-	var meta model.WorkspaceMeta
-	err := storage.ReadJSON(metaPath, &meta)
+	cached, err := readMetaCached(h.DataDir, wsID)
 	rUnlock()
-	if err != nil {
-		http.Error(w, `{"error":"Workspace not found"}`, http.StatusNotFound)
+	if err != nil || cached == nil {
+		writeErr(w, http.StatusNotFound, "Workspace not found")
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]interface{}{
-		"code": 0,
-		"data": meta.Members,
-	})
+	members := append([]model.WorkspaceMember(nil), cached.meta.Members...)
+	writeOK(w, members)
 }
 
 // RemoveMember 移除成員並立即撤銷其所有舊 Magic Link（嚴格僅限 Owner）
@@ -959,7 +892,7 @@ func (h *WorkspaceHandler) RemoveMember(w http.ResponseWriter, r *http.Request) 
 	meta.MemberRevokedAfter[targetEmail] = nowMs
 
 	meta.UpdatedAt = nowMs
-	_ = storage.WriteJSONAtomic(metaPath, meta)
+	_ = writeWorkspaceMetaAtomic(h.DataDir, wsID, meta)
 	ownerEmail := meta.OwnerEmail
 	wUnlock()
 
@@ -990,12 +923,9 @@ func (h *WorkspaceHandler) RemoveMember(w http.ResponseWriter, r *http.Request) 
 		}
 		return false, nil
 	})
+	invalidateUserCache(h.DataDir)
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]interface{}{
-		"code": 0,
-		"data": meta.Members,
-	})
+	writeOK(w, meta.Members)
 }
 
 // SwitchWorkspace 切換空間重新簽發 JWT Token
@@ -1024,11 +954,10 @@ func (h *WorkspaceHandler) SwitchWorkspace(w http.ResponseWriter, r *http.Reques
 	}
 
 	// 嚴格檢查使用者是否擁有此工作區（或其內部受邀單篇文章）的存取權限
-	wsRole, _, meta := GetWorkspaceUserRole(h.DataDir, userID, req.WorkspaceID)
+	wsRole, _, cachedMeta := getWorkspaceUserRoleCached(h.DataDir, userID, req.WorkspaceID)
 	if wsRole == "" {
-		_, hasSharedDoc := FilterMetaForUser(h.DataDir, req.WorkspaceID, "", userEmail, meta)
-		if !hasSharedDoc {
-			http.Error(w, `{"error":"Forbidden: No access to this workspace"}`, http.StatusForbidden)
+		if !cachedMeta.hasAnyExplicitlySharedDoc(h.DataDir, req.WorkspaceID, userEmail) {
+			writeErr(w, http.StatusForbidden, "Forbidden: No access to this workspace")
 			return
 		}
 		wsRole = "viewer"
@@ -1036,19 +965,20 @@ func (h *WorkspaceHandler) SwitchWorkspace(w http.ResponseWriter, r *http.Reques
 
 	token, err := auth.GenerateTokenWithVersion(userID, req.WorkspaceID, user.TokenVersion)
 	if err != nil {
-		http.Error(w, `{"error":"Failed to sign token"}`, http.StatusInternalServerError)
+		writeErr(w, http.StatusInternalServerError, "Failed to sign token")
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]interface{}{
-		"code": 0,
-		"data": map[string]interface{}{
-			"token":         token,
-			"workspaceId":   req.WorkspaceID,
-			"workspaceName": meta.Name,
-			"role":          wsRole,
-		},
+	wsName := ""
+	if cachedMeta != nil {
+		wsName = cachedMeta.meta.Name
+	}
+
+	writeOK(w, map[string]interface{}{
+		"token":         token,
+		"workspaceId":   req.WorkspaceID,
+		"workspaceName": wsName,
+		"role":          wsRole,
 	})
 }
 
@@ -1195,7 +1125,7 @@ func (h *WorkspaceHandler) DeleteWorkspace(w http.ResponseWriter, r *http.Reques
 		}
 	}
 
-	// 徹底刪除本地工作區磁碟目錄
+	// 徹底刪除本地工作區磁碟目錄並立即失效相關快取索引
 	wsDir := filepath.Join(h.DataDir, "workspaces", wsID)
 	if err := os.RemoveAll(wsDir); err != nil {
 		log.Printf("[DeleteWorkspace Error] 移除本地工作區目錄 %s 失敗: %v", wsDir, err)
@@ -1203,6 +1133,8 @@ func (h *WorkspaceHandler) DeleteWorkspace(w http.ResponseWriter, r *http.Reques
 		writeWorkspaceErrorJSON(w, http.StatusInternalServerError, "刪除工作區資料失敗")
 		return
 	}
+	invalidateWorkspaceMetaCache(h.DataDir, wsID)
+	unregisterWorkspaceLocation(h.DataDir, wsID)
 
 	// 立即釋放工作區鎖，再進入 users.json 原子更新與背景 R2 清理
 	wUnlock()
@@ -1255,6 +1187,7 @@ func (h *WorkspaceHandler) DeleteWorkspace(w http.ResponseWriter, r *http.Reques
 		writeWorkspaceErrorJSON(w, http.StatusInternalServerError, "更新使用者工作區清單失敗")
 		return
 	}
+	invalidateUserCache(h.DataDir)
 
 	// 決定回退工作區與名稱
 	fallbackWsID := resolveUserDefaultWorkspaceID(h.DataDir, &updatedUser, userEmail)

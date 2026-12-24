@@ -1,0 +1,33 @@
+{
+  "name": "Nraft.do - 知識庫",
+  "short_name": "Nraft.do",
+  "description": "Nraft.do 是一款極速、現代化的個人與團隊知識庫工作空間，整合區塊筆記編輯器、任務日曆、知識圖譜、AI 助理與 MCP 介面。",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "lang": "zh-TW",
+  "theme_color": "#F0F4F9",
+  "background_color": "#F0F4F9",
+  "categories": ["productivity", "utilities", "business"],
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    },
+    {
+      "src": "/logo.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "maskable"
+    },
+    {
+      "src": "/logo.png",
+      "sizes": "256x256",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ]
+}

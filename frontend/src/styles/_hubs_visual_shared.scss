@@ -57,10 +57,7 @@
   --shared-avatar-5-ink: #005a66;
 }
 
-html[data-resolved-theme="dark"],
-html[data-theme="dark"],
-html.dark-theme,
-body.dark-theme {
+:is(html[data-resolved-theme="dark"], html[data-theme="dark"], html.dark-theme, body.dark-theme) {
   --visual-dot-color: rgba(227, 227, 227, 0.1);
 
   // KnowledgeGraph & MindMap 6 色和諧色盤（Dark）
@@ -123,11 +120,8 @@ body.dark-theme {
 // ==============================================================================
 // 1. 知識圖譜 (KnowledgeGraph) & 層級心智圖 (MindMap) 滿版點陣畫布與毛玻璃 HUD
 // ==============================================================================
-.nraft-visual-container,
-body.dark-theme .nraft-visual-container,
-html.dark-theme body .nraft-visual-container,
-html[data-theme="dark"] .nraft-visual-container,
-html[data-resolved-theme="dark"] .nraft-visual-container {
+:is(body, html.dark-theme body) {
+.nraft-visual-container {
   position: relative;
   display: flex;
   flex-direction: column;
@@ -826,15 +820,13 @@ html[data-resolved-theme="dark"] .nraft-visual-container {
     }
   }
 }
+}
 
 // ==============================================================================
 // 2. 與我共享視圖 (SharedWithMeView) — Gemini 統一語言、6 色頭像與 CSS Grid RWD
 // ==============================================================================
-.nui-shared-view,
-body.dark-theme .nui-shared-view,
-html.dark-theme body .nui-shared-view,
-html[data-theme="dark"] .nui-shared-view,
-html[data-resolved-theme="dark"] .nui-shared-view {
+:is(body, html.dark-theme body) {
+.nui-shared-view {
   container-type: inline-size;
   flex: 1 1 auto;
   height: 100%;
@@ -1795,6 +1787,7 @@ html[data-resolved-theme="dark"] .nui-shared-view {
       }
     }
   }
+}
 }
 
 @media (prefers-reduced-motion: reduce) {

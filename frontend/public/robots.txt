@@ -1,0 +1,5 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://nraft.do/sitemap.xml
+Agentmap: /.well-known/ard.json

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -21,24 +22,489 @@ import (
 type accessCtxKey string
 
 const (
-	 WorkspaceRoleKey accessCtxKey = "workspaceRole"
-	 UserEmailKey     accessCtxKey = "userEmail"
+	WorkspaceRoleKey accessCtxKey = "workspaceRole"
+	UserEmailKey     accessCtxKey = "userEmail"
 )
 
-// LookupUserTokenVersion 純唯讀查詢指定 userID 的工作階段版本號（絕不建立孤兒帳號或寫入磁碟）
+// ==================== 零鎖 UserCache (atomic.Pointer + os.Stat 驗證) ====================
+
+type userCacheEntry struct {
+	user      model.User
+	normEmail string
+	rawKey    string
+}
+
+type userCacheSnapshot struct {
+	modTimeUnixNano int64
+	size            int64
+	fileInfo        os.FileInfo
+	exists          bool
+
+	byID        map[string]userCacheEntry
+	byEmail     map[string]userCacheEntry
+	byWorkspace map[string]string // wsID -> 第一個非孤兒擁有者信箱
+}
+
+type userCacheSlot struct {
+	snap     atomic.Pointer[userCacheSnapshot]
+	reloadMu sync.Mutex
+}
+
+var globalUserCaches sync.Map // cleanDataDir -> *userCacheSlot
+
+func getUserCacheSlot(dataDir string) *userCacheSlot {
+	key := filepath.Clean(dataDir)
+	if v, ok := globalUserCaches.Load(key); ok {
+		return v.(*userCacheSlot)
+	}
+	slot := &userCacheSlot{}
+	actual, _ := globalUserCaches.LoadOrStore(key, slot)
+	return actual.(*userCacheSlot)
+}
+
+func buildUserCacheSnapshot(users map[string]model.User, fi os.FileInfo, exists bool) *userCacheSnapshot {
+	snap := &userCacheSnapshot{
+		exists:      exists,
+		byID:        make(map[string]userCacheEntry, len(users)),
+		byEmail:     make(map[string]userCacheEntry, len(users)),
+		byWorkspace: make(map[string]string, len(users)),
+	}
+	if fi != nil {
+		snap.fileInfo = fi
+		snap.size = fi.Size()
+		snap.modTimeUnixNano = fi.ModTime().UnixNano()
+	}
+	for rawKey, u := range users {
+		normEmail := strings.ToLower(strings.TrimSpace(rawKey))
+		if normEmail == "" {
+			normEmail = strings.ToLower(strings.TrimSpace(u.Email))
+		}
+		uCopy := cloneCachedUser(u)
+		entry := userCacheEntry{
+			user:      uCopy,
+			normEmail: normEmail,
+			rawKey:    rawKey,
+		}
+		if uCopy.ID != "" {
+			snap.byID[uCopy.ID] = entry
+		}
+		if normEmail != "" {
+			snap.byEmail[normEmail] = entry
+		}
+		if normEmail != "" && !isOrphanLocalEmail(normEmail) {
+			for _, wsID := range uCopy.Workspaces {
+				if wsID == "" {
+					continue
+				}
+				if existing, ok := snap.byWorkspace[wsID]; !ok || normEmail < existing {
+					snap.byWorkspace[wsID] = normEmail
+				}
+			}
+		}
+	}
+	return snap
+}
+
+func cloneCachedUser(u model.User) model.User {
+	cp := u
+	if u.Workspaces != nil {
+		cp.Workspaces = append([]string(nil), u.Workspaces...)
+	}
+	if u.ClaimedPluginTrials != nil {
+		m := make(map[string]int64, len(u.ClaimedPluginTrials))
+		for k, v := range u.ClaimedPluginTrials {
+			m[k] = v
+		}
+		cp.ClaimedPluginTrials = m
+	}
+	return cp
+}
+
+// getUserCacheSnapshot 透過 atomic.Pointer + 單次 os.Stat 零鎖取得最新 users.json 唯讀快照，
+// 只要磁碟檔案 inode / size / mtime 未變更即零鎖、零檔案讀取、零 JSON 反序列化直接命中。
+func getUserCacheSnapshot(dataDir string) (*userCacheSnapshot, error) {
+	if strings.TrimSpace(dataDir) == "" {
+		return nil, fmt.Errorf("empty dataDir")
+	}
+	slot := getUserCacheSlot(dataDir)
+	usersPath := filepath.Join(dataDir, "users.json")
+
+	fi, statErr := os.Stat(usersPath)
+	cur := slot.snap.Load()
+	if statErr == nil {
+		if cur != nil && cur.exists && cur.fileInfo != nil &&
+			os.SameFile(fi, cur.fileInfo) &&
+			fi.Size() == cur.size &&
+			fi.ModTime().UnixNano() == cur.modTimeUnixNano {
+			return cur, nil
+		}
+	} else if os.IsNotExist(statErr) {
+		if cur != nil && !cur.exists {
+			return cur, nil
+		}
+	}
+
+	slot.reloadMu.Lock()
+	defer slot.reloadMu.Unlock()
+
+	fi, statErr = os.Stat(usersPath)
+	cur = slot.snap.Load()
+	if statErr == nil {
+		if cur != nil && cur.exists && cur.fileInfo != nil &&
+			os.SameFile(fi, cur.fileInfo) &&
+			fi.Size() == cur.size &&
+			fi.ModTime().UnixNano() == cur.modTimeUnixNano {
+			return cur, nil
+		}
+	} else if os.IsNotExist(statErr) {
+		emptySnap := buildUserCacheSnapshot(nil, nil, false)
+		slot.snap.Store(emptySnap)
+		return emptySnap, nil
+	} else {
+		return nil, statErr
+	}
+
+	unlockUsers := lockUsersFile(dataDir)
+	fiAfter, statAfterErr := os.Stat(usersPath)
+	users := make(map[string]model.User)
+	var readErr error
+	if statAfterErr == nil {
+		readErr = storage.ReadJSON(usersPath, &users)
+	}
+	unlockUsers()
+
+	if statAfterErr != nil {
+		if os.IsNotExist(statAfterErr) {
+			emptySnap := buildUserCacheSnapshot(nil, nil, false)
+			slot.snap.Store(emptySnap)
+			return emptySnap, nil
+		}
+		return nil, statAfterErr
+	}
+	if readErr != nil {
+		return nil, readErr
+	}
+
+	newSnap := buildUserCacheSnapshot(users, fiAfter, true)
+	slot.snap.Store(newSnap)
+	return newSnap, nil
+}
+
+// invalidateUserCache 清除指定 dataDir 的使用者快取，強制下次讀取重新載入
+func invalidateUserCache(dataDir string) {
+	if strings.TrimSpace(dataDir) == "" {
+		return
+	}
+	key := filepath.Clean(dataDir)
+	if v, ok := globalUserCaches.Load(key); ok {
+		v.(*userCacheSlot).snap.Store(nil)
+	}
+}
+
+// ==================== Write-Through MetaCache (RWMutex + inode/mtime/size 驗證) ====================
+
+type legacyCollabDocInfo struct {
+	ownerLower string
+	collabs    []model.DocCollaborator
+	folderID   string
+}
+
+type cachedWorkspaceMeta struct {
+	modTimeUnixNano int64
+	size            int64
+	fileInfo        os.FileInfo
+
+	meta model.WorkspaceMeta // 唯讀快照，絕不可由外部原地修改
+
+	ownerLower       string
+	memberRoles      map[string]string   // lowerEmail -> normalized role
+	explicitSharedBy map[string][]string // lowerEmail -> []docID (由 DocMeta 預計算)
+	legacyDocIDs     []string            // 缺乏 CollaborationMode/Collaborators/Revision 的歷史摘要 docID
+
+	legacyMu            sync.RWMutex
+	legacyDocsDirMod    int64
+	legacyDocsDirSize   int64
+	legacyDocsLoaded    bool
+	legacyDocsInfoByDoc map[string]legacyCollabDocInfo
+}
+
+type metaCacheStore struct {
+	mu      sync.RWMutex
+	entries map[string]*cachedWorkspaceMeta // "<cleanDataDir>::<wsID>" -> entry
+}
+
+var globalMetaCache = &metaCacheStore{
+	entries: make(map[string]*cachedWorkspaceMeta),
+}
+
+func cloneDocSummary(s model.DocSummary) model.DocSummary {
+	cp := s
+	if s.Collaborators != nil {
+		cp.Collaborators = append([]model.DocCollaborator(nil), s.Collaborators...)
+	}
+	if s.Tags != nil {
+		cp.Tags = append([]string(nil), s.Tags...)
+	}
+	return cp
+}
+
+// cloneWorkspaceMeta 產生 WorkspaceMeta 的完整深拷貝，避免呼叫端修改回傳值污染快取或引發資料競態
+func cloneWorkspaceMeta(src model.WorkspaceMeta) model.WorkspaceMeta {
+	cp := src
+	if src.Members != nil {
+		cp.Members = append([]model.WorkspaceMember(nil), src.Members...)
+	}
+	if src.Folders != nil {
+		cp.Folders = append([]model.Folder(nil), src.Folders...)
+	}
+	if src.DocMeta != nil {
+		dm := make(map[string]model.DocSummary, len(src.DocMeta))
+		for k, v := range src.DocMeta {
+			dm[k] = cloneDocSummary(v)
+		}
+		cp.DocMeta = dm
+	}
+	if src.Settings.InstalledPlugins != nil {
+		ip := make(map[string]model.InstalledPluginState, len(src.Settings.InstalledPlugins))
+		for k, v := range src.Settings.InstalledPlugins {
+			ip[k] = v
+		}
+		cp.Settings.InstalledPlugins = ip
+	}
+	if src.Settings.CustomPlugins != nil {
+		cp.Settings.CustomPlugins = append([]model.CustomPluginManifest(nil), src.Settings.CustomPlugins...)
+	}
+	if src.ActiveInviteTokens != nil {
+		m := make(map[string]string, len(src.ActiveInviteTokens))
+		for k, v := range src.ActiveInviteTokens {
+			m[k] = v
+		}
+		cp.ActiveInviteTokens = m
+	}
+	if src.RevokedInviteTokens != nil {
+		m := make(map[string]int64, len(src.RevokedInviteTokens))
+		for k, v := range src.RevokedInviteTokens {
+			m[k] = v
+		}
+		cp.RevokedInviteTokens = m
+	}
+	if src.MemberRevokedAfter != nil {
+		m := make(map[string]int64, len(src.MemberRevokedAfter))
+		for k, v := range src.MemberRevokedAfter {
+			m[k] = v
+		}
+		cp.MemberRevokedAfter = m
+	}
+	return cp
+}
+
+func buildCachedWorkspaceMeta(meta model.WorkspaceMeta, fi os.FileInfo) *cachedWorkspaceMeta {
+	safeMeta := cloneWorkspaceMeta(meta)
+	entry := &cachedWorkspaceMeta{
+		meta:             safeMeta,
+		ownerLower:       strings.ToLower(strings.TrimSpace(safeMeta.OwnerEmail)),
+		memberRoles:      make(map[string]string, len(safeMeta.Members)),
+		explicitSharedBy: make(map[string][]string),
+	}
+	if fi != nil {
+		entry.fileInfo = fi
+		entry.size = fi.Size()
+		entry.modTimeUnixNano = fi.ModTime().UnixNano()
+	}
+
+	for _, m := range safeMeta.Members {
+		em := strings.ToLower(strings.TrimSpace(m.Email))
+		if em == "" {
+			continue
+		}
+		role := m.Role
+		if role != "owner" && role != "editor" && role != "viewer" {
+			role = "editor"
+		}
+		if _, exists := entry.memberRoles[em]; !exists {
+			entry.memberRoles[em] = role
+		}
+	}
+
+	for docID, summary := range safeMeta.DocMeta {
+		seenForDoc := make(map[string]struct{}, len(summary.Collaborators)+1)
+		if ownerEm := strings.ToLower(strings.TrimSpace(summary.OwnerEmail)); ownerEm != "" {
+			seenForDoc[ownerEm] = struct{}{}
+			entry.explicitSharedBy[ownerEm] = append(entry.explicitSharedBy[ownerEm], docID)
+		}
+		for _, c := range summary.Collaborators {
+			ce := strings.ToLower(strings.TrimSpace(c.Email))
+			if ce == "" {
+				continue
+			}
+			if _, dup := seenForDoc[ce]; !dup {
+				seenForDoc[ce] = struct{}{}
+				entry.explicitSharedBy[ce] = append(entry.explicitSharedBy[ce], docID)
+			}
+		}
+		if summary.CollaborationMode == "" && len(summary.Collaborators) == 0 && summary.Revision == 0 {
+			entry.legacyDocIDs = append(entry.legacyDocIDs, docID)
+		}
+	}
+
+	return entry
+}
+
+// readMetaCached 從 Write-Through MetaCache 取得唯讀快取條目（單次 os.Stat 驗證 inode/size/mtime）
+func readMetaCached(dataDir, wsID string) (*cachedWorkspaceMeta, error) {
+	if strings.TrimSpace(dataDir) == "" || !isSafeDocID(wsID) {
+		return nil, fmt.Errorf("invalid dataDir or workspaceId")
+	}
+	metaPath := filepath.Join(dataDir, "workspaces", wsID, "meta.json")
+	fi, statErr := os.Stat(metaPath)
+	if statErr != nil {
+		return nil, statErr
+	}
+
+	key := workspaceLockKey(dataDir, wsID)
+	globalMetaCache.mu.RLock()
+	cached, ok := globalMetaCache.entries[key]
+	globalMetaCache.mu.RUnlock()
+	if ok && cached != nil && cached.fileInfo != nil &&
+		os.SameFile(fi, cached.fileInfo) &&
+		fi.Size() == cached.size &&
+		fi.ModTime().UnixNano() == cached.modTimeUnixNano {
+		return cached, nil
+	}
+
+	var meta model.WorkspaceMeta
+	if err := storage.ReadJSON(metaPath, &meta); err != nil {
+		return nil, err
+	}
+	if fi2, err2 := os.Stat(metaPath); err2 == nil {
+		fi = fi2
+	}
+	entry := buildCachedWorkspaceMeta(meta, fi)
+
+	globalMetaCache.mu.Lock()
+	globalMetaCache.entries[key] = entry
+	globalMetaCache.mu.Unlock()
+	return entry, nil
+}
+
+// readMetaCopyCached 回傳指定工作區 meta.json 的安全深拷貝副本（命中快取時零磁碟讀取與 JSON 解析）
+func readMetaCopyCached(dataDir, wsID string) (model.WorkspaceMeta, error) {
+	entry, err := readMetaCached(dataDir, wsID)
+	if err != nil {
+		return model.WorkspaceMeta{}, err
+	}
+	return cloneWorkspaceMeta(entry.meta), nil
+}
+
+// writeWorkspaceMetaAtomic 原子寫入 meta.json 並立即 Write-Through 更新 MetaCache
+func writeWorkspaceMetaAtomic(dataDir, wsID string, meta model.WorkspaceMeta) error {
+	metaPath := filepath.Join(dataDir, "workspaces", wsID, "meta.json")
+	if err := storage.WriteJSONAtomic(metaPath, meta); err != nil {
+		return err
+	}
+	if fi, err := os.Stat(metaPath); err == nil {
+		entry := buildCachedWorkspaceMeta(meta, fi)
+		key := workspaceLockKey(dataDir, wsID)
+		globalMetaCache.mu.Lock()
+		globalMetaCache.entries[key] = entry
+		globalMetaCache.mu.Unlock()
+	} else {
+		invalidateWorkspaceMetaCache(dataDir, wsID)
+	}
+	return nil
+}
+
+// invalidateWorkspaceMetaCache 移除指定工作區的 MetaCache 條目
+func invalidateWorkspaceMetaCache(dataDir, wsID string) {
+	key := workspaceLockKey(dataDir, wsID)
+	globalMetaCache.mu.Lock()
+	delete(globalMetaCache.entries, key)
+	globalMetaCache.mu.Unlock()
+}
+
+// ensureLegacyCollabCache 僅在工作區含有缺少協作者欄位的舊版摘要時，依 docs/ 目錄 mtime 快取補讀結果
+func (c *cachedWorkspaceMeta) ensureLegacyCollabCache(dataDir, wsID string) map[string]legacyCollabDocInfo {
+	if len(c.legacyDocIDs) == 0 {
+		return nil
+	}
+	docsDir := filepath.Join(dataDir, "workspaces", wsID, "docs")
+	fi, statErr := os.Stat(docsDir)
+	if statErr != nil {
+		return nil
+	}
+	modNano := fi.ModTime().UnixNano()
+	sz := fi.Size()
+
+	c.legacyMu.RLock()
+	if c.legacyDocsLoaded && c.legacyDocsDirMod == modNano && c.legacyDocsDirSize == sz {
+		info := c.legacyDocsInfoByDoc
+		c.legacyMu.RUnlock()
+		return info
+	}
+	c.legacyMu.RUnlock()
+
+	loaded := make(map[string]legacyCollabDocInfo, len(c.legacyDocIDs))
+	for _, docID := range c.legacyDocIDs {
+		if !isSafeDocID(docID) {
+			continue
+		}
+		var doc model.Document
+		if storage.ReadJSON(filepath.Join(docsDir, docID+".json"), &doc) == nil {
+			loaded[docID] = legacyCollabDocInfo{
+				ownerLower: strings.ToLower(strings.TrimSpace(doc.OwnerEmail)),
+				collabs:    append([]model.DocCollaborator(nil), doc.Collaborators...),
+				folderID:   doc.FolderID,
+			}
+		}
+	}
+
+	c.legacyMu.Lock()
+	c.legacyDocsDirMod = modNano
+	c.legacyDocsDirSize = sz
+	c.legacyDocsLoaded = true
+	c.legacyDocsInfoByDoc = loaded
+	c.legacyMu.Unlock()
+	return loaded
+}
+
+// hasAnyExplicitlySharedDoc 零拷貝快速檢查指定信箱於該工作區內是否有任何明確受邀的單篇共享文件
+func (c *cachedWorkspaceMeta) hasAnyExplicitlySharedDoc(dataDir, wsID, userEmail string) bool {
+	if c == nil || userEmail == "" {
+		return false
+	}
+	normEmail := strings.ToLower(strings.TrimSpace(userEmail))
+	if ids := c.explicitSharedBy[normEmail]; len(ids) > 0 {
+		return true
+	}
+	if len(c.legacyDocIDs) == 0 {
+		return false
+	}
+	legacyMap := c.ensureLegacyCollabCache(dataDir, wsID)
+	for _, info := range legacyMap {
+		if info.ownerLower == normEmail {
+			return true
+		}
+		for _, col := range info.collabs {
+			if strings.EqualFold(col.Email, normEmail) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// LookupUserTokenVersion 純唯讀查詢指定 userID 的工作階段版本號（走零鎖 UserCache，絕不建立孤兒帳號或寫入磁碟）
 func LookupUserTokenVersion(dataDir, userID string) (int64, bool) {
 	uid := strings.TrimSpace(userID)
 	if dataDir == "" || uid == "" {
 		return 0, false
 	}
-	users, err := readUsersSnapshot(dataDir)
-	if err != nil {
+	snap, err := getUserCacheSnapshot(dataDir)
+	if err != nil || snap == nil {
 		return 0, false
 	}
-	for _, u := range users {
-		if u.ID == uid {
-			return u.TokenVersion, true
-		}
+	if entry, ok := snap.byID[uid]; ok {
+		return entry.user.TokenVersion, true
 	}
 	return 0, false
 }
@@ -55,71 +521,76 @@ func ValidateActiveToken(dataDir, tokenString string) (*model.AuthClaims, error)
 	return auth.ValidateTokenWithVersion(tokenString, NewTokenVersionChecker(dataDir))
 }
 
-// ResolveUserByID 根據 userID 純唯讀查找 User 與其正規化 Email（絕不為未知 userID 自動向磁碟寫入孤兒帳號）
+// ResolveUserByID 根據 userID 純唯讀查找 User 與其正規化 Email（走零鎖 UserCache，絕不為未知 userID 自動向磁碟寫入孤兒帳號）
 func ResolveUserByID(dataDir, userID string) (*model.User, string) {
 	uid := strings.TrimSpace(userID)
 	if dataDir == "" || uid == "" {
 		return nil, ""
 	}
-	users, err := readUsersSnapshot(dataDir)
-	if err != nil {
+	snap, err := getUserCacheSnapshot(dataDir)
+	if err != nil || snap == nil {
 		return nil, ""
 	}
-
-	for email, u := range users {
-		if u.ID == uid {
-			uCopy := u
-			normEmail := strings.ToLower(strings.TrimSpace(email))
-			if normEmail == "" {
-				normEmail = strings.ToLower(strings.TrimSpace(u.Email))
-			}
-			return &uCopy, normEmail
-		}
+	if entry, ok := snap.byID[uid]; ok {
+		uCopy := cloneCachedUser(entry.user)
+		return &uCopy, entry.normEmail
 	}
-
 	return nil, ""
 }
 
-// ResolveWorkspaceOwnerEmail 取得指定工作區的真實擁有者信箱（優先過濾 @nraft.local 孤兒信箱）
+// ResolveWorkspaceOwnerEmail 取得指定工作區的真實擁有者信箱（優先走 MetaCache 與 UserCache，過濾 @nraft.local 孤兒信箱）
 func ResolveWorkspaceOwnerEmail(dataDir, wsID string) string {
-	metaPath := filepath.Join(dataDir, "workspaces", wsID, "meta.json")
-	var meta model.WorkspaceMeta
 	var fallbackOrphan string
-	if err := storage.ReadJSON(metaPath, &meta); err == nil {
-		cleanOwner := strings.ToLower(strings.TrimSpace(meta.OwnerEmail))
-		if cleanOwner != "" && !isOrphanLocalEmail(cleanOwner) {
-			return cleanOwner
+	if cached, err := readMetaCached(dataDir, wsID); err == nil && cached != nil {
+		if cached.ownerLower != "" && !isOrphanLocalEmail(cached.ownerLower) {
+			return cached.ownerLower
 		}
-		if cleanOwner != "" {
-			fallbackOrphan = cleanOwner
+		if cached.ownerLower != "" {
+			fallbackOrphan = cached.ownerLower
 		}
-		for _, m := range meta.Members {
+		for _, m := range cached.meta.Members {
 			cleanMember := strings.ToLower(strings.TrimSpace(m.Email))
 			if m.Role == "owner" && cleanMember != "" && !isOrphanLocalEmail(cleanMember) {
 				return cleanMember
 			}
 		}
 	}
-	// 從 users.json 反查誰擁有此 wsID（優先回傳真實信箱）
-	usersPath := filepath.Join(dataDir, "users.json")
-	var users map[string]model.User
-	if err := storage.ReadJSON(usersPath, &users); err == nil {
-		for email, u := range users {
-			cleanE := strings.ToLower(strings.TrimSpace(email))
-			if cleanE == "" {
-				cleanE = strings.ToLower(strings.TrimSpace(u.Email))
-			}
-			if isOrphanLocalEmail(cleanE) {
-				continue
-			}
-			for _, w := range u.Workspaces {
-				if w == wsID {
-					return cleanE
-				}
-			}
+	if snap, err := getUserCacheSnapshot(dataDir); err == nil && snap != nil {
+		if em, ok := snap.byWorkspace[wsID]; ok && em != "" {
+			return em
 		}
 	}
 	return fallbackOrphan
+}
+
+// evaluateWorkspaceUserRoleReadOnly 零拷貝計算使用者在唯讀 cachedWorkspaceMeta 上的角色及是否需要修復 meta.json
+func evaluateWorkspaceUserRoleReadOnly(user *model.User, userEmail, wsID string, cached *cachedWorkspaceMeta) (role string, needWrite bool) {
+	if user == nil || userEmail == "" || cached == nil {
+		return "", false
+	}
+	isInUserWorkspaces := false
+	for _, w := range user.Workspaces {
+		if w == wsID {
+			isInUserWorkspaces = true
+			break
+		}
+	}
+
+	if (cached.ownerLower == "" || strings.HasSuffix(cached.ownerLower, "@nraft.local")) && isInUserWorkspaces {
+		return "owner", true
+	}
+	if cached.ownerLower != "" && cached.ownerLower == userEmail {
+		return "owner", false
+	}
+	if mRole, ok := cached.memberRoles[userEmail]; ok {
+		return mRole, false
+	}
+	if isInUserWorkspaces {
+		if cached.ownerLower == "" || cached.ownerLower == userEmail || strings.HasSuffix(cached.ownerLower, "@nraft.local") {
+			return "owner", true
+		}
+	}
+	return "", false
 }
 
 // evaluateWorkspaceUserRole 依 meta 與 user 判定角色及是否需要修復 meta.json（純計算，不寫檔）
@@ -188,38 +659,46 @@ func getWorkspaceUserRoleLocked(dataDir, userID, wsID string, meta *model.Worksp
 	return role, userEmail, needWrite
 }
 
-// GetWorkspaceUserRole 判定使用者對目標工作區的角色 ("owner" | "editor" | "viewer" | "")
-// 使用全域工作區讀寫鎖保護 meta.json，僅在確實需補齊 Owner/Member 時升級取得寫鎖再重讀寫入，杜絕併發覆寫。
-func GetWorkspaceUserRole(dataDir, userID, wsID string) (string, string, model.WorkspaceMeta) {
+// getWorkspaceUserRoleCached 為熱路徑專用的零拷貝角色解析（命中 UserCache + MetaCache 時免除磁碟讀檔與 DocMeta 複製）
+func getWorkspaceUserRoleCached(dataDir, userID, wsID string) (string, string, *cachedWorkspaceMeta) {
 	user, userEmail := ResolveUserByID(dataDir, userID)
-	metaPath := filepath.Join(dataDir, "workspaces", wsID, "meta.json")
-
-	// 快路徑：先以讀鎖檢查，絕大多數請求無須修改 meta.json
-	var meta model.WorkspaceMeta
-	rUnlock := rLockWorkspace(dataDir, wsID)
-	_ = storage.ReadJSON(metaPath, &meta)
-	rUnlock()
-
 	if user == nil || userEmail == "" {
-		return "", "", meta
+		cached, _ := readMetaCached(dataDir, wsID)
+		return "", "", cached
 	}
 
-	role, needWrite := evaluateWorkspaceUserRole(user, userEmail, wsID, &meta)
-	if !needWrite {
-		return role, userEmail, meta
+	// 快路徑：優先透過 MetaCache 檢查角色（零磁碟讀檔與 JSON 解析）
+	cached, err := readMetaCached(dataDir, wsID)
+	if err == nil && cached != nil {
+		role, needWrite := evaluateWorkspaceUserRoleReadOnly(user, userEmail, wsID, cached)
+		if !needWrite {
+			return role, userEmail, cached
+		}
 	}
 
-	// 慢路徑：確實需要補寫 OwnerEmail 或 Members 時，取得全域工作區寫鎖後重讀最新 meta.json 再原子寫入
+	// 慢路徑：meta.json 尚不存在或確實需要補寫 OwnerEmail 時，升級寫鎖重讀並原子寫入（Write-Through MetaCache）
 	wUnlock := lockWorkspace(dataDir, wsID)
-	defer wUnlock()
-
+	metaPath := filepath.Join(dataDir, "workspaces", wsID, "meta.json")
 	var freshMeta model.WorkspaceMeta
 	_ = storage.ReadJSON(metaPath, &freshMeta)
-	role, needWrite = evaluateWorkspaceUserRole(user, userEmail, wsID, &freshMeta)
+	role, needWrite := evaluateWorkspaceUserRole(user, userEmail, wsID, &freshMeta)
 	if needWrite {
-		_ = storage.WriteJSONAtomic(metaPath, freshMeta)
+		_ = writeWorkspaceMetaAtomic(dataDir, wsID, freshMeta)
 	}
-	return role, userEmail, freshMeta
+	wUnlock()
+
+	refreshed, _ := readMetaCached(dataDir, wsID)
+	return role, userEmail, refreshed
+}
+
+// GetWorkspaceUserRole 判定使用者對目標工作區的角色 ("owner" | "editor" | "viewer" | "")
+// 優先命中 UserCache 與 MetaCache 避免重複讀取磁碟與 JSON 反序列化，僅在需補寫 Owner 時升級工作區寫鎖。
+func GetWorkspaceUserRole(dataDir, userID, wsID string) (string, string, model.WorkspaceMeta) {
+	role, userEmail, cached := getWorkspaceUserRoleCached(dataDir, userID, wsID)
+	if cached != nil {
+		return role, userEmail, cloneWorkspaceMeta(cached.meta)
+	}
+	return role, userEmail, model.WorkspaceMeta{}
 }
 
 // GetDocUserRole 判定使用者對單篇文章的存取權限 ("owner" | "editor" | "viewer" | "")
@@ -297,39 +776,85 @@ func sanitizeWorkspaceMetaForRole(meta model.WorkspaceMeta, wsRole string) model
 }
 
 // FilterMetaForUser 針對非工作區全權成員（如僅受邀單篇文章的外部協作者）過濾可見的文章與資料夾，
-// 並一律剝除敏感憑證與內部邀請管理欄位。回傳過濾後的 WorkspaceMeta 與是否有任何可見項目
+// 並一律剝除敏感憑證與內部邀請管理欄位。優先直接讀取 meta.DocMeta 內的 OwnerEmail/Collaborators，
+// 僅針對缺少協作者欄位的舊版摘要才回退讀取磁碟 docs/*.json，徹底消滅 O(N) 磁碟掃描。
 func FilterMetaForUser(dataDir, wsID, wsRole, userEmail string, meta model.WorkspaceMeta) (model.WorkspaceMeta, bool) {
 	if wsRole == "owner" || wsRole == "editor" || wsRole == "viewer" {
 		return sanitizeWorkspaceMetaForRole(meta, wsRole), true
 	}
-	if userEmail == "" {
+	normEmail := strings.ToLower(strings.TrimSpace(userEmail))
+	if normEmail == "" {
 		return model.WorkspaceMeta{}, false
 	}
 
 	allowedDocs := make(map[string]model.DocSummary)
 	allowedFolderIDs := make(map[string]bool)
 
+	var legacyMap map[string]legacyCollabDocInfo
+	legacyMapLoaded := false
+
 	for docID, summary := range meta.DocMeta {
-		docPath := filepath.Join(dataDir, "workspaces", wsID, "docs", docID+".json")
-		var doc model.Document
-		if err := storage.ReadJSON(docPath, &doc); err == nil {
-			// 僅當使用者明確為該文檔 Owner 或明確列於該文檔 Collaborators 受邀名單時，才視為可見共享文檔（不因 link_view/link_edit 公開連結而將他人工作區掛載至側邊欄）
-			isExplicitlyShared := false
-			if doc.OwnerEmail != "" && strings.EqualFold(doc.OwnerEmail, userEmail) {
-				isExplicitlyShared = true
-			} else {
-				for _, c := range doc.Collaborators {
-					if strings.EqualFold(c.Email, userEmail) {
+		isExplicitlyShared := false
+		folderID := summary.FolderID
+
+		if summary.OwnerEmail != "" && strings.EqualFold(summary.OwnerEmail, normEmail) {
+			isExplicitlyShared = true
+		} else {
+			for _, c := range summary.Collaborators {
+				if strings.EqualFold(c.Email, normEmail) {
+					isExplicitlyShared = true
+					break
+				}
+			}
+		}
+
+		// 僅當舊版/手寫測試摘要未包含協作者元資料時，退回檢查磁碟（並複用 MetaCache 增量快取）
+		if !isExplicitlyShared && summary.CollaborationMode == "" && len(summary.Collaborators) == 0 && summary.Revision == 0 && dataDir != "" && wsID != "" {
+			if !legacyMapLoaded {
+				legacyMapLoaded = true
+				if cached, err := readMetaCached(dataDir, wsID); err == nil && cached != nil {
+					legacyMap = cached.ensureLegacyCollabCache(dataDir, wsID)
+				}
+			}
+			if info, ok := legacyMap[docID]; ok {
+				if info.ownerLower == normEmail {
+					isExplicitlyShared = true
+				} else {
+					for _, c := range info.collabs {
+						if strings.EqualFold(c.Email, normEmail) {
+							isExplicitlyShared = true
+							break
+						}
+					}
+				}
+				if folderID == "" && info.folderID != "" {
+					folderID = info.folderID
+				}
+			} else if legacyMap == nil {
+				docPath := filepath.Join(dataDir, "workspaces", wsID, "docs", docID+".json")
+				var doc model.Document
+				if err := storage.ReadJSON(docPath, &doc); err == nil {
+					if doc.OwnerEmail != "" && strings.EqualFold(doc.OwnerEmail, normEmail) {
 						isExplicitlyShared = true
-						break
+					} else {
+						for _, c := range doc.Collaborators {
+							if strings.EqualFold(c.Email, normEmail) {
+								isExplicitlyShared = true
+								break
+							}
+						}
+					}
+					if folderID == "" && doc.FolderID != "" {
+						folderID = doc.FolderID
 					}
 				}
 			}
-			if isExplicitlyShared {
-				allowedDocs[docID] = summary
-				if doc.FolderID != "" {
-					allowedFolderIDs[doc.FolderID] = true
-				}
+		}
+
+		if isExplicitlyShared {
+			allowedDocs[docID] = summary
+			if folderID != "" {
+				allowedFolderIDs[folderID] = true
 			}
 		}
 	}
@@ -373,15 +898,15 @@ func WorkspaceAccessMiddleware(dataDir string) func(http.Handler) http.Handler {
 			userID := auth.GetUserID(r)
 			wsID := chi.URLParam(r, "ws")
 			if userID == "" || wsID == "" {
-				http.Error(w, `{"error":"Unauthorized"}`, http.StatusUnauthorized)
+				writeErr(w, http.StatusUnauthorized, "Unauthorized")
 				return
 			}
 			if !isSafeDocID(wsID) {
-				http.Error(w, `{"error":"Invalid workspace ID"}`, http.StatusBadRequest)
+				writeErr(w, http.StatusBadRequest, "Invalid workspace ID")
 				return
 			}
 
-			wsRole, userEmail, meta := GetWorkspaceUserRole(dataDir, userID, wsID)
+			wsRole, userEmail, cachedMeta := getWorkspaceUserRoleCached(dataDir, userID, wsID)
 			docID := chi.URLParam(r, "id")
 			method := r.Method
 			isWrite := method == http.MethodPost || method == http.MethodPut || method == http.MethodDelete || method == http.MethodPatch
@@ -390,7 +915,7 @@ func WorkspaceAccessMiddleware(dataDir string) func(http.Handler) http.Handler {
 			// 0. 工作區 AI 助理端點 (/ai/chat, /ai/models, /ai/conversations*)：嚴格限工作區成員（owner/editor/viewer）
 			if subPath == "/ai" || strings.HasPrefix(subPath, "/ai/") {
 				if wsRole != "owner" && wsRole != "editor" && wsRole != "viewer" {
-					http.Error(w, `{"error":"Forbidden: 您沒有此工作區的 AI 使用權限"}`, http.StatusForbidden)
+					writeErr(w, http.StatusForbidden, "Forbidden: 您沒有此工作區的 AI 使用權限")
 					return
 				}
 				ctx := context.WithValue(r.Context(), WorkspaceRoleKey, wsRole)
@@ -402,7 +927,7 @@ func WorkspaceAccessMiddleware(dataDir string) func(http.Handler) http.Handler {
 			// 0.5 工作區成員管理操作 (POST /invite, DELETE /members/{email})：嚴格僅限工作區 owner
 			if (subPath == "/invite" && method == http.MethodPost) || (strings.HasPrefix(subPath, "/members/") && method == http.MethodDelete) {
 				if wsRole != "owner" {
-					http.Error(w, `{"error":"Forbidden: 僅限工作區擁有者可邀請或移除成員"}`, http.StatusForbidden)
+					writeErr(w, http.StatusForbidden, "Forbidden: 僅限工作區擁有者可邀請或移除成員")
 					return
 				}
 				ctx := context.WithValue(r.Context(), WorkspaceRoleKey, wsRole)
@@ -414,7 +939,7 @@ func WorkspaceAccessMiddleware(dataDir string) func(http.Handler) http.Handler {
 			// 0.55 工作區刪除操作 (DELETE /api/v1/workspaces/{ws})：嚴格僅限工作區 owner
 			if (subPath == "" || subPath == "/") && method == http.MethodDelete {
 				if wsRole != "owner" {
-					http.Error(w, `{"error":"Forbidden: 僅限工作區擁有者可刪除工作區"}`, http.StatusForbidden)
+					writeErr(w, http.StatusForbidden, "Forbidden: 僅限工作區擁有者可刪除工作區")
 					return
 				}
 				ctx := context.WithValue(r.Context(), WorkspaceRoleKey, wsRole)
@@ -427,11 +952,11 @@ func WorkspaceAccessMiddleware(dataDir string) func(http.Handler) http.Handler {
 			if subPath == "/settings" {
 				if isWrite {
 					if wsRole != "owner" && wsRole != "editor" {
-						http.Error(w, `{"error":"Forbidden: 您沒有修改此工作區設定的權限"}`, http.StatusForbidden)
+						writeErr(w, http.StatusForbidden, "Forbidden: 您沒有修改此工作區設定的權限")
 						return
 					}
 				} else if wsRole != "owner" && wsRole != "editor" && wsRole != "viewer" {
-					http.Error(w, `{"error":"Forbidden: 您沒有檢視此工作區設定的權限"}`, http.StatusForbidden)
+					writeErr(w, http.StatusForbidden, "Forbidden: 您沒有檢視此工作區設定的權限")
 					return
 				}
 				ctx := context.WithValue(r.Context(), WorkspaceRoleKey, wsRole)
@@ -448,16 +973,16 @@ func WorkspaceAccessMiddleware(dataDir string) func(http.Handler) http.Handler {
 				cleanSubPath := strings.TrimRight(subPath, "/")
 				if strings.HasPrefix(cleanSubPath, "/plugins/") && strings.HasSuffix(cleanSubPath, "/activate") && method == http.MethodPost {
 					if wsRole != "owner" {
-						http.Error(w, `{"error":"Forbidden: 僅限工作區擁有者可啟用插件授權"}`, http.StatusForbidden)
+						writeErr(w, http.StatusForbidden, "Forbidden: 僅限工作區擁有者可啟用插件授權")
 						return
 					}
 				} else if isWrite {
 					if wsRole != "owner" && wsRole != "editor" {
-						http.Error(w, `{"error":"Forbidden: 您沒有修改此工作區插件或執行此操作的權限"}`, http.StatusForbidden)
+						writeErr(w, http.StatusForbidden, "Forbidden: 您沒有修改此工作區插件或執行此操作的權限")
 						return
 					}
 				} else if wsRole != "owner" && wsRole != "editor" && wsRole != "viewer" {
-					http.Error(w, `{"error":"Forbidden: 您沒有檢視此工作區插件的權限"}`, http.StatusForbidden)
+					writeErr(w, http.StatusForbidden, "Forbidden: 您沒有檢視此工作區插件的權限")
 					return
 				}
 				ctx := context.WithValue(r.Context(), WorkspaceRoleKey, wsRole)
@@ -468,12 +993,9 @@ func WorkspaceAccessMiddleware(dataDir string) func(http.Handler) http.Handler {
 
 			// 0.7 站內通知標記已讀 (POST /notifications/read)：允許任何具此工作區存取權限之成員（含 viewer 與受邀單篇協作者）標記自身通知為已讀
 			if subPath == "/notifications/read" && method == http.MethodPost {
-				if wsRole == "" {
-					_, hasAnyDoc := FilterMetaForUser(dataDir, wsID, wsRole, userEmail, meta)
-					if !hasAnyDoc {
-						http.Error(w, `{"error":"Forbidden: 您沒有此工作區的通知權限"}`, http.StatusForbidden)
-						return
-					}
+				if wsRole == "" && !cachedMeta.hasAnyExplicitlySharedDoc(dataDir, wsID, userEmail) {
+					writeErr(w, http.StatusForbidden, "Forbidden: 您沒有此工作區的通知權限")
+					return
 				}
 				ctx := context.WithValue(r.Context(), WorkspaceRoleKey, wsRole)
 				ctx = context.WithValue(ctx, UserEmailKey, userEmail)
@@ -484,12 +1006,9 @@ func WorkspaceAccessMiddleware(dataDir string) func(http.Handler) http.Handler {
 			// 0.75 區塊評論發表／回覆 (POST /comments)：允許具檢視權限的成員（含 viewer 與受邀單篇檢視者）進入 handler，
 			// 由 CreateComment 依目標 docId 嚴格檢核文件可見權限（絕不允許修改文件正文）
 			if subPath == "/comments" && method == http.MethodPost {
-				if wsRole == "" {
-					_, hasAnyDoc := FilterMetaForUser(dataDir, wsID, wsRole, userEmail, meta)
-					if !hasAnyDoc {
-						http.Error(w, `{"error":"Forbidden: 您沒有此工作區的評論權限"}`, http.StatusForbidden)
-						return
-					}
+				if wsRole == "" && !cachedMeta.hasAnyExplicitlySharedDoc(dataDir, wsID, userEmail) {
+					writeErr(w, http.StatusForbidden, "Forbidden: 您沒有此工作區的評論權限")
+					return
 				}
 				ctx := context.WithValue(r.Context(), WorkspaceRoleKey, wsRole)
 				ctx = context.WithValue(ctx, UserEmailKey, userEmail)
@@ -500,7 +1019,7 @@ func WorkspaceAccessMiddleware(dataDir string) func(http.Handler) http.Handler {
 			// 1. 若為單篇文檔路由 (/docs/{id} 及其子動作 /move, /publish, /unpublish, /restore, /export)
 			if docID != "" && strings.HasPrefix(subPath, "/docs/") {
 				if !isSafeDocID(docID) {
-					http.Error(w, `{"error":"Invalid document ID"}`, http.StatusBadRequest)
+					writeErr(w, http.StatusBadRequest, "Invalid document ID")
 					return
 				}
 				docPath := filepath.Join(dataDir, "workspaces", wsID, "docs", docID+".json")
@@ -516,29 +1035,29 @@ func WorkspaceAccessMiddleware(dataDir string) func(http.Handler) http.Handler {
 				if isMoveOrRestore {
 					// 移動與從垃圾桶還原嚴格限工作區 owner / editor，禁止單篇外部協作者或 link_edit 操作
 					if wsRole != "owner" && wsRole != "editor" {
-						http.Error(w, `{"error":"Forbidden: 您沒有移動或還原此工作區文章的權限"}`, http.StatusForbidden)
+						writeErr(w, http.StatusForbidden, "Forbidden: 您沒有移動或還原此工作區文章的權限")
 						return
 					}
 				} else if isDeleteOrPublish {
 					// 刪除、發布、取消發布限工作區 owner / editor（或文檔真實擁有者本人），禁止單篇 editor / link_edit 刪除或發布擁有者文件
 					if wsRole != "owner" && wsRole != "editor" && !isDocOwner {
-						http.Error(w, `{"error":"Forbidden: 您沒有刪除或發布此文章的權限"}`, http.StatusForbidden)
+						writeErr(w, http.StatusForbidden, "Forbidden: 您沒有刪除或發布此文章的權限")
 						return
 					}
 				} else if docExists {
 					effectiveRole := GetDocUserRole(wsRole, userEmail, doc)
 					if effectiveRole == "" {
-						http.Error(w, `{"error":"Forbidden: 您沒有此文章的檢視或編輯權限"}`, http.StatusForbidden)
+						writeErr(w, http.StatusForbidden, "Forbidden: 您沒有此文章的檢視或編輯權限")
 						return
 					}
 					if isWrite && effectiveRole == "viewer" {
-						http.Error(w, `{"error":"Forbidden: 您僅有此文章的檢視權限，無法編輯或刪除"}`, http.StatusForbidden)
+						writeErr(w, http.StatusForbidden, "Forbidden: 您僅有此文章的檢視權限，無法編輯或刪除")
 						return
 					}
 				} else {
 					// 建立新文章，必須擁有工作區的 owner 或 editor 權限
 					if wsRole != "owner" && wsRole != "editor" {
-						http.Error(w, `{"error":"Forbidden: 您沒有在此工作區建立或編輯文章的權限"}`, http.StatusForbidden)
+						writeErr(w, http.StatusForbidden, "Forbidden: 您沒有在此工作區建立或編輯文章的權限")
 						return
 					}
 				}
@@ -552,7 +1071,7 @@ func WorkspaceAccessMiddleware(dataDir string) func(http.Handler) http.Handler {
 			// 2. 若為工作區級別寫入操作 (建立/刪除資料夾、快速新增文件、清空垃圾桶、插件設定、附件上傳等)
 			if isWrite {
 				if wsRole != "owner" && wsRole != "editor" {
-					http.Error(w, `{"error":"Forbidden: 您沒有此工作區的編輯或管理權限"}`, http.StatusForbidden)
+					writeErr(w, http.StatusForbidden, "Forbidden: 您沒有此工作區的編輯或管理權限")
 					return
 				}
 				ctx := context.WithValue(r.Context(), WorkspaceRoleKey, wsRole)
@@ -562,13 +1081,9 @@ func WorkspaceAccessMiddleware(dataDir string) func(http.Handler) http.Handler {
 			}
 
 			// 3. 若為工作區讀取操作 (GET /meta, /graph, /mindmap, /sync/recent, /members, /plugins, /attachments/{id})
-			if wsRole == "" {
-				// 檢查是否至少有一篇受邀協作的單篇文檔
-				_, hasAnyDoc := FilterMetaForUser(dataDir, wsID, wsRole, userEmail, meta)
-				if !hasAnyDoc {
-					http.Error(w, `{"error":"Forbidden: 您沒有此工作區或資料夾的檢視權限"}`, http.StatusForbidden)
-					return
-				}
+			if wsRole == "" && !cachedMeta.hasAnyExplicitlySharedDoc(dataDir, wsID, userEmail) {
+				writeErr(w, http.StatusForbidden, "Forbidden: 您沒有此工作區或資料夾的檢視權限")
+				return
 			}
 
 			ctx := context.WithValue(r.Context(), WorkspaceRoleKey, wsRole)
@@ -908,7 +1423,7 @@ func EnsureDataAndR2Isolation(dataDir string, r2Pub *publish.R2Publisher) {
 
 				if metaChanged {
 					meta.UpdatedAt = time.Now().UnixMilli()
-					_ = storage.WriteJSONAtomic(metaPath, meta)
+					_ = writeWorkspaceMetaAtomic(dataDir, wsID, meta)
 				}
 
 				// 同步清理 graph.json 中不在 meta.DocMeta 或屬於任務／子頁／已刪除文件的無效節點與連線
@@ -1027,6 +1542,7 @@ func EnsureDataAndR2Isolation(dataDir string, r2Pub *publish.R2Publisher) {
 			}
 			return changed, nil
 		})
+		invalidateUserCache(dataDir)
 	}
 
 	if r2Pub != nil {

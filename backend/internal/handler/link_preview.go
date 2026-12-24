@@ -2,19 +2,19 @@ package handler
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"html"
 	"io"
-	"net"
+	"log"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"path"
 	"regexp"
 	"strings"
 	"time"
+
+	"nraft.do/backend/internal/netutil"
 )
 
 // LinkPreviewHandler 負責安全抓取外部網頁的 Open Graph / HTML Metadata 預覽資訊
@@ -50,152 +50,50 @@ var (
 	reWhitespace   = regexp.MustCompile(`\s+`)
 )
 
-// ValidatePreviewURL 執行嚴格 SSRF 檢核，拒絕非法協定、內網主機、Cloud Metadata 與私有 IP
+func (h *LinkPreviewHandler) previewValidateOptions() netutil.ValidateOptions {
+	return netutil.ValidateOptions{
+		AllowHTTP:         true,
+		RequireHTTPS:      false,
+		AllowLocalhost:    h.AllowLoopbackForTest,
+		BlockPrivateHosts: true,
+	}
+}
+
+// ValidatePreviewURL 委託 netutil.ValidateExternalURL 執行嚴格 SSRF 檢核，絕不洩漏內網 IP 細節
 func (h *LinkPreviewHandler) ValidatePreviewURL(rawURL string) (*url.URL, error) {
 	trimmed := strings.TrimSpace(rawURL)
 	if trimmed == "" {
 		return nil, fmt.Errorf("連結網址不得為空")
 	}
-	if len(trimmed) > 4096 {
-		return nil, fmt.Errorf("連結網址長度超出上限")
-	}
-	for _, r := range trimmed {
-		if r < 0x20 || r == 0x7f {
-			return nil, fmt.Errorf("連結網址包含非法控制字元")
-		}
-	}
-
-	parsed, err := url.Parse(trimmed)
+	parsed, err := netutil.ValidateExternalURL(trimmed, h.previewValidateOptions())
 	if err != nil {
-		return nil, fmt.Errorf("無效的網址格式")
-	}
-	scheme := strings.ToLower(parsed.Scheme)
-	if scheme != "http" && scheme != "https" {
-		return nil, fmt.Errorf("僅允許 http 或 https 網頁連結，拒絕 %s", parsed.Scheme)
-	}
-	host := strings.TrimSpace(parsed.Hostname())
-	if host == "" {
-		return nil, fmt.Errorf("網址缺少有效的主機名稱")
-	}
-	lowerHost := strings.ToLower(host)
-	if lowerHost == "metadata.google.internal" ||
-		lowerHost == "metadata" ||
-		strings.HasSuffix(lowerHost, ".internal") ||
-		strings.HasSuffix(lowerHost, ".local") {
-		return nil, fmt.Errorf("SSRF 防護：禁止存取內部主機名稱 (%s)", host)
-	}
-	if !h.AllowLoopbackForTest && (lowerHost == "localhost" || strings.HasSuffix(lowerHost, ".localhost")) {
-		return nil, fmt.Errorf("SSRF 防護：禁止存取 localhost 位址")
-	}
-
-	if parsedIP := net.ParseIP(host); parsedIP != nil {
-		if err := h.validatePreviewTargetIP(parsedIP); err != nil {
-			return nil, err
+		if errors.Is(err, netutil.ErrInvalidURL) {
+			return nil, fmt.Errorf("無效的網址格式")
 		}
+		return nil, fmt.Errorf("SSRF 防護：%w", netutil.ErrBlockedAddress)
 	}
-
 	return parsed, nil
 }
 
-func (h *LinkPreviewHandler) validatePreviewTargetIP(ip net.IP) error {
-	if ip == nil {
-		return fmt.Errorf("無效的 IP 位址")
-	}
-	addr, ok := netip.AddrFromSlice(ip)
-	if !ok {
-		return fmt.Errorf("無效的 IP 位址 (%s)", ip.String())
-	}
-	addr = addr.Unmap()
-	if h.AllowLoopbackForTest && addr.IsLoopback() {
+func (h *LinkPreviewHandler) newSafePreviewClient() *http.Client {
+	opts := h.previewValidateOptions()
+	checkRedirect := func(redirectReq *http.Request, via []*http.Request) error {
+		if len(via) >= linkPreviewMaxRedirects {
+			return netutil.ErrTooManyRedirects
+		}
+		redirectReq.Header.Del("Authorization")
+		redirectReq.Header.Del("Cookie")
+		redirectReq.Header.Del("Proxy-Authorization")
+		if redirectReq.URL == nil {
+			return netutil.ErrInvalidURL
+		}
+		if _, vErr := h.ValidatePreviewURL(redirectReq.URL.String()); vErr != nil {
+			return vErr
+		}
 		return nil
 	}
-	if addr.IsUnspecified() {
-		return fmt.Errorf("SSRF 防護：禁止存取未指定位址 (%s)", addr.String())
-	}
-	if addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() {
-		return fmt.Errorf("SSRF 防護：禁止存取 Link-Local / Cloud Metadata 位址 (%s)", addr.String())
-	}
-	if addr.IsPrivate() {
-		return fmt.Errorf("SSRF 防護：禁止存取私有內網位址 (%s)", addr.String())
-	}
-	if addr.IsMulticast() || addr.IsInterfaceLocalMulticast() {
-		return fmt.Errorf("SSRF 防護：禁止存取 Multicast 位址 (%s)", addr.String())
-	}
-	if addr.IsLoopback() {
-		return fmt.Errorf("SSRF 防護：禁止存取 Loopback 本機位址 (%s)", addr.String())
-	}
-	// 額外封鎖 CGNAT (100.64.0.0/10)、保留網段 (0.0.0.0/8) 與其餘非公網 IP
-	if ip4 := ip.To4(); ip4 != nil {
-		if ip4[0] == 0 {
-			return fmt.Errorf("SSRF 防護：禁止存取保留位址 (%s)", ip4.String())
-		}
-		if ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127 {
-			return fmt.Errorf("SSRF 防護：禁止存取共享位址空間 (%s)", ip4.String())
-		}
-	}
-	if isNonPublicIP(ip) {
-		return fmt.Errorf("SSRF 防護：禁止存取非公網保留位址 (%s)", addr.String())
-	}
-	return nil
-}
-
-func (h *LinkPreviewHandler) newSafePreviewClient() (*http.Client, *http.Transport) {
-	dialer := &net.Dialer{
-		Timeout:   4 * time.Second,
-		KeepAlive: 15 * time.Second,
-	}
-	safeTransport := &http.Transport{
-		DialContext: func(dialCtx context.Context, network, addr string) (net.Conn, error) {
-			host, port, splitErr := net.SplitHostPort(addr)
-			if splitErr != nil {
-				return nil, fmt.Errorf("無效的連線目標位址: %v", splitErr)
-			}
-			var ips []net.IP
-			if parsedIP := net.ParseIP(host); parsedIP != nil {
-				ips = []net.IP{parsedIP}
-			} else {
-				resolved, lookupErr := net.DefaultResolver.LookupIP(dialCtx, "ip", host)
-				if lookupErr != nil || len(resolved) == 0 {
-					return nil, fmt.Errorf("無法解析目標主機 IP (%s)", host)
-				}
-				ips = resolved
-			}
-			for _, ip := range ips {
-				if ipErr := h.validatePreviewTargetIP(ip); ipErr != nil {
-					return nil, ipErr
-				}
-			}
-			var lastErr error
-			for _, ip := range ips {
-				conn, dialErr := dialer.DialContext(dialCtx, network, net.JoinHostPort(ip.String(), port))
-				if dialErr == nil {
-					return conn, nil
-				}
-				lastErr = dialErr
-			}
-			if lastErr != nil {
-				return nil, lastErr
-			}
-			return nil, fmt.Errorf("無法連線至目標主機 (%s)", host)
-		},
-	}
-
-	client := &http.Client{
-		Timeout:   linkPreviewTimeout,
-		Transport: safeTransport,
-		CheckRedirect: func(redirectReq *http.Request, via []*http.Request) error {
-			if len(via) >= linkPreviewMaxRedirects {
-				return errors.New("重導向次數過多")
-			}
-			redirectReq.Header.Del("Authorization")
-			redirectReq.Header.Del("Cookie")
-			if _, vErr := h.ValidatePreviewURL(redirectReq.URL.String()); vErr != nil {
-				return vErr
-			}
-			return nil
-		},
-	}
-	return client, safeTransport
+	// 生產模式直接複用進程級 netutil.SafeTransport() Keep-Alive 連線池；測試模式才啟用獨立 allowLocalhost Transport
+	return netutil.NewSafeClientWithOptions(linkPreviewTimeout, 0, 0, opts, checkRedirect)
 }
 
 // FetchSafePublicPage 執行嚴格 SSRF 防護並安全抓取公開網頁內容（防 DNS Rebinding、6 秒逾時、最多 5 次逐跳重導向驗證與位元組上限）
@@ -215,8 +113,7 @@ func (h *LinkPreviewHandler) FetchSafePublicPage(ctx context.Context, rawURL str
 	reqCtx, cancel := context.WithTimeout(ctx, linkPreviewTimeout)
 	defer cancel()
 
-	client, safeTransport := h.newSafePreviewClient()
-	defer safeTransport.CloseIdleConnections()
+	client := h.newSafePreviewClient()
 
 	httpReq, err := http.NewRequestWithContext(reqCtx, http.MethodGet, validatedURL.String(), nil)
 	if err != nil {
@@ -228,6 +125,9 @@ func (h *LinkPreviewHandler) FetchSafePublicPage(ctx context.Context, rawURL str
 
 	resp, err := client.Do(httpReq)
 	if err != nil {
+		if errors.Is(err, netutil.ErrBlockedAddress) {
+			return nil, "", 0, fmt.Errorf("SSRF 防護：%w", netutil.ErrBlockedAddress)
+		}
 		return nil, "", 0, err
 	}
 	defer resp.Body.Close()
@@ -249,18 +149,14 @@ func (h *LinkPreviewHandler) FetchPreview(w http.ResponseWriter, r *http.Request
 	var req struct {
 		URL string `json:"url"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024)).Decode(&req); err != nil {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusBadRequest)
-		_ = json.NewEncoder(w).Encode(map[string]interface{}{"error": "無效的請求格式"})
+	if err := decodeJSON(w, r, 16*1024, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "無效的請求格式")
 		return
 	}
 
 	validatedURL, err := h.ValidatePreviewURL(req.URL)
 	if err != nil {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusBadRequest)
-		_ = json.NewEncoder(w).Encode(map[string]interface{}{"error": err.Error()})
+		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
@@ -269,13 +165,11 @@ func (h *LinkPreviewHandler) FetchPreview(w http.ResponseWriter, r *http.Request
 	ctx, cancel := context.WithTimeout(r.Context(), linkPreviewTimeout)
 	defer cancel()
 
-	client, safeTransport := h.newSafePreviewClient()
-	defer safeTransport.CloseIdleConnections()
+	client := h.newSafePreviewClient()
 
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, validatedURL.String(), nil)
 	if err != nil {
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]interface{}{"code": 0, "data": fallback})
+		writeOK(w, fallback)
 		return
 	}
 	httpReq.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 NraftLinkPreview/1.0")
@@ -284,16 +178,14 @@ func (h *LinkPreviewHandler) FetchPreview(w http.ResponseWriter, r *http.Request
 
 	resp, err := client.Do(httpReq)
 	if err != nil {
-		// 若重導向或連線命中 SSRF 防護，以 400 明確拒絕
-		if strings.Contains(err.Error(), "SSRF 防護") {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusBadRequest)
-			_ = json.NewEncoder(w).Encode(map[string]interface{}{"error": err.Error()})
+		// 若重導向或連線命中 SSRF 防護，以 400 明確拒絕且絕不洩漏內網 IP
+		if errors.Is(err, netutil.ErrBlockedAddress) || strings.Contains(err.Error(), "SSRF 防護") {
+			writeErr(w, http.StatusBadRequest, fmt.Sprintf("SSRF 防護：%s", netutil.ErrBlockedAddress.Error()))
 			return
 		}
+		log.Printf("[LinkPreview Warning] fetch %s failed: %v", validatedURL.Host, err)
 		fallback.Error = "無法連線至目標網頁，已使用網址預設顯示"
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]interface{}{"code": 0, "data": fallback})
+		writeOK(w, fallback)
 		return
 	}
 	defer resp.Body.Close()
@@ -305,8 +197,7 @@ func (h *LinkPreviewHandler) FetchPreview(w http.ResponseWriter, r *http.Request
 
 	if resp.StatusCode >= 400 {
 		fallback.Error = fmt.Sprintf("目標網站回傳狀態碼 %d，已使用網址預設顯示", resp.StatusCode)
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]interface{}{"code": 0, "data": fallback})
+		writeOK(w, fallback)
 		return
 	}
 
@@ -315,24 +206,21 @@ func (h *LinkPreviewHandler) FetchPreview(w http.ResponseWriter, r *http.Request
 		res := buildFallbackLinkPreview(validatedURL)
 		res.Image = validatedURL.String()
 		res.Fetched = true
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]interface{}{"code": 0, "data": res})
+		writeOK(w, res)
 		return
 	}
 	if ct != "" && !strings.Contains(ct, "text/html") && !strings.Contains(ct, "application/xhtml") && !strings.Contains(ct, "text/plain") {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		res := buildFallbackLinkPreview(validatedURL)
 		res.Fetched = true
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]interface{}{"code": 0, "data": res})
+		writeOK(w, res)
 		return
 	}
 
 	bodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, linkPreviewMaxBodyBytes))
 	if readErr != nil && len(bodyBytes) == 0 {
 		fallback.Error = "讀取目標網頁內容失敗"
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]interface{}{"code": 0, "data": fallback})
+		writeOK(w, fallback)
 		return
 	}
 
@@ -356,11 +244,7 @@ func (h *LinkPreviewHandler) FetchPreview(w http.ResponseWriter, r *http.Request
 		result.SiteName = fallback.SiteName
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]interface{}{
-		"code": 0,
-		"data": result,
-	})
+	writeOK(w, result)
 }
 
 func buildFallbackLinkPreview(u *url.URL) LinkPreviewResult {

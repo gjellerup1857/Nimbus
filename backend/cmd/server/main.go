@@ -1,19 +1,25 @@
 package main
 
 import (
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
+	"math"
+	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/signal"
 	"path"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -56,9 +62,7 @@ func main() {
 	r2Cfg := config.LoadR2Config()
 
 	// [H-S09] 生產環境強制要求高強度 JWT_SECRET（至少 32 bytes），缺失或過短一律拒絕啟動
-	isProd := os.Getenv("FLY_APP_NAME") != "" ||
-		strings.EqualFold(strings.TrimSpace(os.Getenv("ENV")), "production") ||
-		strings.EqualFold(strings.TrimSpace(os.Getenv("GO_ENV")), "production")
+	isProd := isProductionEnv()
 	jwtSecret := config.LoadJWTSecret()
 	if isProd && len(jwtSecret) < 32 {
 		log.Fatalf("[Nraft.do] ❌ 生產環境必須設定長度至少 32 bytes 的 JWT_SECRET 環境變數，拒絕啟動")
@@ -92,21 +96,16 @@ func main() {
 
 	r := chi.NewRouter()
 
-	// 基礎中介軟體
+	// 基礎中介軟體（採可信代理防偽造 IP、全站安全標頭、條件 Gzip 壓縮與嚴格 CORS）
 	r.Use(middleware.RequestID)
-	r.Use(middleware.RealIP)
+	r.Use(trustedRealIPMiddleware)
 	r.Use(middleware.Logger)
 	r.Use(middleware.Recoverer)
+	r.Use(securityHeadersMiddleware)
+	r.Use(gzipMiddleware)
 
 	// [M-01] CORS 跨域配置：移除萬用 "*" 並關閉 AllowCredentials（認證改走 Authorization: Bearer）
-	r.Use(cors.Handler(cors.Options{
-		AllowedOrigins:   buildAllowedCORSOrigins(),
-		AllowedMethods:   []string{"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"},
-		AllowedHeaders:   []string{"Accept", "Authorization", "Content-Type", "X-CSRF-Token"},
-		ExposedHeaders:   []string{"Link"},
-		AllowCredentials: false,
-		MaxAge:           300,
-	}))
+	r.Use(cors.Handler(buildCORSOptions()))
 
 	// 實例化各模組 Handler（注入背景 Write-Behind R2 同步佇列）
 	authHandler := &handler.AuthHandler{DataDir: absDataDir, R2Publisher: r2Publisher}
@@ -172,21 +171,26 @@ func main() {
 	// 啟動每 60 秒背景到期提醒掃描器（掃描所有工作區 index.sqlite 並寫入通知中心）
 	taskHandler.StartReminderScanner(appCtx, 60*time.Second)
 
+	// 進程內輕量 Token-Bucket 限流器（依功能敏感度分級配置，含背景定時清理避免記憶體洩漏）
+	authRateLimiter := newIPRateLimiter(appCtx, 30, 20)
+	anonAIRateLimiter := newIPRateLimiter(appCtx, 30, 20)
+	publicWriteRateLimiter := newIPRateLimiter(appCtx, 60, 30)
+
 	// 1. 公開 API 端點
 	r.Get("/api/v1/auth/config", authHandler.GetPublicAuthConfig)
-	r.Post("/api/v1/auth/register", authHandler.Register)
+	r.With(rateLimitMiddleware(authRateLimiter)).Post("/api/v1/auth/register", authHandler.Register)
 	r.Post("/api/v1/auth/login", authHandler.Login)
-	r.Post("/api/v1/auth/sso", authHandler.SSOLogin)
-	r.Post("/api/v1/auth/google", authHandler.GoogleLogin)
-	r.Post("/api/v1/workspaces/accept-invite", workspaceHandler.AcceptInvite)
+	r.With(rateLimitMiddleware(authRateLimiter)).Post("/api/v1/auth/sso", authHandler.SSOLogin)
+	r.With(rateLimitMiddleware(authRateLimiter)).Post("/api/v1/auth/google", authHandler.GoogleLogin)
+	r.With(rateLimitMiddleware(authRateLimiter)).Post("/api/v1/workspaces/accept-invite", workspaceHandler.AcceptInvite)
 
 	// 1.5 公開協作/分享文檔存取與更新 (支援 link_edit 與 link_view，免登入或跨工作區存取)
 	r.Get("/api/v1/public/docs/{id}", docHandler.GetPublicSharedDoc)
-	r.Put("/api/v1/public/docs/{id}", docHandler.SavePublicSharedDoc)
-	r.Post("/api/v1/public/docs/{id}/blocks/{blockId}/comments", taskHandler.CreatePublicBlockComment)
-	r.Post("/api/v1/public/docs/{id}/blocks/{blockId}/reactions", taskHandler.TogglePublicBlockReaction)
-	r.Post("/api/v1/ai/chat", aiHandler.StreamChat)
-	r.Post("/api/v1/ai/models", aiHandler.FetchModels)
+	r.With(rateLimitMiddleware(publicWriteRateLimiter)).Put("/api/v1/public/docs/{id}", docHandler.SavePublicSharedDoc)
+	r.With(rateLimitMiddleware(publicWriteRateLimiter)).Post("/api/v1/public/docs/{id}/blocks/{blockId}/comments", taskHandler.CreatePublicBlockComment)
+	r.With(rateLimitMiddleware(publicWriteRateLimiter)).Post("/api/v1/public/docs/{id}/blocks/{blockId}/reactions", taskHandler.TogglePublicBlockReaction)
+	r.With(rateLimitMiddleware(anonAIRateLimiter)).Post("/api/v1/ai/chat", aiHandler.StreamChat)
+	r.With(rateLimitMiddleware(anonAIRateLimiter)).Post("/api/v1/ai/models", aiHandler.FetchModels)
 
 	// 2. 公開靜態發布頁面存取 (提供 HTML 渲染與安全防護)
 	r.Handle("/public/*", handler.NewPublicHandler(absDataDir))
@@ -235,6 +239,7 @@ func main() {
 			ws.Get("/docs/{id}", docHandler.GetDoc)
 			ws.Put("/docs/{id}", docHandler.SaveDoc)
 			ws.Post("/docs/reorder", docHandler.ReorderDocs)
+			ws.Post("/folders/reorder", docHandler.ReorderFolders)
 			ws.Post("/docs/batch-delete", docHandler.BatchDeleteDocs)
 			ws.Post("/docs/{id}/move", docHandler.MoveDoc)
 			ws.Post("/docs/quick-create", docHandler.QuickCreateDoc)
@@ -263,6 +268,7 @@ func main() {
 			// 全文搜尋與標籤統計
 			ws.Get("/search", docHandler.SearchDocs)
 			ws.Get("/tags", docHandler.GetTags)
+			ws.Post("/tags/delete", docHandler.DeleteWorkspaceTag)
 
 			// 靜態網頁發布
 			ws.Post("/docs/{id}/publish", publishHandler.PublishDoc)
@@ -304,31 +310,22 @@ func main() {
 	if staticDir == "" {
 		staticDir = "../frontend/dist"
 	}
+	var closeStaticRoot func() error
 	if absStatic, err := filepath.Abs(staticDir); err == nil {
 		if info, err := os.Stat(absStatic); err == nil && info.IsDir() {
-			log.Printf("[Nraft.do] 🌐 靜態前端資源已掛載: %s", absStatic)
-			fileServer := http.FileServer(http.Dir(absStatic))
-			r.Get("/*", func(w http.ResponseWriter, req *http.Request) {
-				cleanPath := path.Clean("/" + req.URL.Path)
-				if cleanPath == "/" || cleanPath == "/index.html" || cleanPath == "/sw.js" {
-					w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate, max-age=0")
-					w.Header().Set("Pragma", "no-cache")
-					w.Header().Set("Expires", "0")
-				}
-				cleanRel := strings.TrimPrefix(cleanPath, "/")
-				if cleanRel != "" {
-					filePath := filepath.Join(absStatic, filepath.FromSlash(cleanRel))
-					if relCheck, relErr := filepath.Rel(absStatic, filePath); relErr == nil && relCheck != ".." && !strings.HasPrefix(relCheck, ".."+string(os.PathSeparator)) {
-						if info, statErr := os.Stat(filePath); statErr == nil && !info.IsDir() {
-							fileServer.ServeHTTP(w, req)
-							return
-						}
-					}
-				}
-				w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate, max-age=0")
-				http.ServeFile(w, req, filepath.Join(absStatic, "index.html"))
-			})
+			staticHandler, closer, rootErr := newStaticFileHandler(absStatic)
+			if rootErr != nil {
+				log.Printf("[Nraft.do] ⚠️ 無法掛載靜態前端目錄 %s: %v", absStatic, rootErr)
+			} else {
+				closeStaticRoot = closer
+				log.Printf("[Nraft.do] 🌐 靜態前端資源已安全掛載 (os.Root): %s", absStatic)
+				r.Get("/*", staticHandler.ServeHTTP)
+				r.Head("/*", staticHandler.ServeHTTP)
+			}
 		}
+	}
+	if closeStaticRoot != nil {
+		defer func() { _ = closeStaticRoot() }()
 	}
 
 	serverAddr := fmt.Sprintf(":%s", port)
@@ -336,6 +333,8 @@ func main() {
 		Addr:              serverAddr,
 		Handler:           r,
 		ReadHeaderTimeout: 15 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    64 << 10,
 	}
 
 	errCh := make(chan error, 1)
@@ -370,11 +369,37 @@ func main() {
 	}
 }
 
+func isProductionEnv() bool {
+	return strings.TrimSpace(os.Getenv("FLY_APP_NAME")) != "" ||
+		strings.EqualFold(strings.TrimSpace(os.Getenv("APP_ENV")), "production") ||
+		strings.EqualFold(strings.TrimSpace(os.Getenv("ENV")), "production") ||
+		strings.EqualFold(strings.TrimSpace(os.Getenv("GO_ENV")), "production")
+}
+
+func isTrustedProxyEnv() bool {
+	return strings.EqualFold(strings.TrimSpace(os.Getenv("TRUST_PROXY")), "true") ||
+		strings.TrimSpace(os.Getenv("FLY_APP_NAME")) != ""
+}
+
+func buildCORSOptions() cors.Options {
+	return cors.Options{
+		AllowedOrigins:   buildAllowedCORSOrigins(),
+		AllowedMethods:   []string{"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"},
+		AllowedHeaders:   []string{"Accept", "Authorization", "Content-Type", "X-CSRF-Token"},
+		ExposedHeaders:   []string{"Link", "X-AI-Upstream-Error", "X-AI-Resolved-Model", "X-AI-Fallback-From"},
+		AllowCredentials: false,
+		MaxAge:           300,
+	}
+}
+
 func buildAllowedCORSOrigins() []string {
-	origins := []string{"http://localhost:5173", "http://localhost:3000"}
-	seen := map[string]bool{
-		"http://localhost:5173": true,
-		"http://localhost:3000": true,
+	origins := make([]string, 0, 4)
+	seen := make(map[string]bool)
+	if !isProductionEnv() {
+		for _, devOrigin := range []string{"http://localhost:5173", "http://localhost:3000"} {
+			seen[devOrigin] = true
+			origins = append(origins, devOrigin)
+		}
 	}
 	if raw := strings.TrimSpace(os.Getenv("CORS_ALLOWED_ORIGINS")); raw != "" {
 		for _, part := range strings.Split(raw, ",") {
@@ -389,6 +414,606 @@ func buildAllowedCORSOrigins() []string {
 		}
 	}
 	return origins
+}
+
+// mainSiteContentSecurityPolicy 為主站 SPA HTML 採用的嚴格 CSP（無 script-src 'unsafe-inline'，
+// 精準相容 Google Identity Services、Google Fonts、行內樣式、data:/blob: 圖片與外部 AI API）。
+const mainSiteContentSecurityPolicy = "default-src 'self'; " +
+	"script-src 'self' https://accounts.google.com/gsi/client; " +
+	"style-src 'self' 'unsafe-inline' https://accounts.google.com/gsi/style https://fonts.googleapis.com; " +
+	"img-src 'self' data: blob: https:; " +
+	"font-src 'self' data: https://fonts.gstatic.com; " +
+	"connect-src 'self' https://accounts.google.com https://openrouter.ai https://generativelanguage.googleapis.com https:; " +
+	"frame-src https://accounts.google.com; " +
+	"object-src 'none'; " +
+	"base-uri 'self'; " +
+	"form-action 'self'; " +
+	"frame-ancestors 'none'"
+
+type cspResponseWriter struct {
+	http.ResponseWriter
+	wroteHeader bool
+}
+
+func (w *cspResponseWriter) applyMainSiteCSPIfNeeded() {
+	if w.wroteHeader {
+		return
+	}
+	h := w.Header()
+	if h.Get("Content-Security-Policy") != "" {
+		return
+	}
+	ct := strings.ToLower(strings.TrimSpace(h.Get("Content-Type")))
+	if ct == "" || strings.Contains(ct, "text/html") {
+		h.Set("Content-Security-Policy", mainSiteContentSecurityPolicy)
+	}
+}
+
+func (w *cspResponseWriter) WriteHeader(statusCode int) {
+	w.applyMainSiteCSPIfNeeded()
+	w.wroteHeader = true
+	w.ResponseWriter.WriteHeader(statusCode)
+}
+
+func (w *cspResponseWriter) Write(p []byte) (int, error) {
+	if !w.wroteHeader {
+		if w.Header().Get("Content-Type") == "" && len(p) > 0 {
+			w.Header().Set("Content-Type", http.DetectContentType(p))
+		}
+		w.applyMainSiteCSPIfNeeded()
+		w.wroteHeader = true
+	}
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *cspResponseWriter) Flush() {
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (w *cspResponseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+func isPublicPublishedPath(p string) bool {
+	return p == "/public" || strings.HasPrefix(p, "/public/")
+}
+
+// securityHeadersMiddleware 為全站回應注入基礎 HTTP 安全標頭，並於主站 HTML 加上嚴格 CSP（不覆蓋 /public/ 自訂策略）。
+func securityHeadersMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("Referrer-Policy", "strict-origin-when-cross-origin")
+		h.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=(), usb=()")
+		h.Set("Cross-Origin-Opener-Policy", "same-origin-allow-popups")
+
+		isPublic := isPublicPublishedPath(r.URL.Path)
+		if !isPublic {
+			h.Set("X-Frame-Options", "DENY")
+		}
+		if r.TLS != nil || strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https") {
+			h.Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+		}
+
+		if !isPublic && !strings.HasPrefix(r.URL.Path, "/api/") {
+			cw := &cspResponseWriter{ResponseWriter: w}
+			next.ServeHTTP(cw, r)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+var gzipWriterPool = sync.Pool{
+	New: func() any {
+		gz, _ := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
+		return gz
+	},
+}
+
+var precompressedExtensions = map[string]bool{
+	".png":   true,
+	".jpg":   true,
+	".jpeg":  true,
+	".webp":  true,
+	".gif":   true,
+	".zip":   true,
+	".gz":    true,
+	".br":    true,
+	".woff2": true,
+	".mp4":   true,
+}
+
+func hasPrecompressedExtension(urlPath string) bool {
+	ext := strings.ToLower(path.Ext(urlPath))
+	return precompressedExtensions[ext]
+}
+
+func acceptsGzipEncoding(headerVal string) bool {
+	if headerVal == "" {
+		return false
+	}
+	for _, part := range strings.Split(headerVal, ",") {
+		seg := strings.TrimSpace(part)
+		if seg == "" {
+			continue
+		}
+		params := strings.Split(seg, ";")
+		coding := strings.ToLower(strings.TrimSpace(params[0]))
+		if coding != "gzip" {
+			continue
+		}
+		qZero := false
+		for _, param := range params[1:] {
+			kv := strings.SplitN(strings.TrimSpace(param), "=", 2)
+			if len(kv) == 2 && strings.EqualFold(strings.TrimSpace(kv[0]), "q") {
+				if q, err := strconv.ParseFloat(strings.TrimSpace(kv[1]), 64); err == nil && q <= 0 {
+					qZero = true
+				}
+			}
+		}
+		if !qZero {
+			return true
+		}
+	}
+	return false
+}
+
+func ensureVaryHeader(h http.Header, value string) {
+	for _, existing := range h.Values("Vary") {
+		for _, item := range strings.Split(existing, ",") {
+			if strings.EqualFold(strings.TrimSpace(item), value) {
+				return
+			}
+		}
+	}
+	h.Add("Vary", value)
+}
+
+func isCompressibleContentType(ct string) bool {
+	lower := strings.ToLower(strings.TrimSpace(ct))
+	if lower == "" {
+		return true
+	}
+	if strings.Contains(lower, "text/event-stream") {
+		return false
+	}
+	for _, prefix := range []string{
+		"image/png",
+		"image/jpeg",
+		"image/webp",
+		"image/gif",
+		"video/mp4",
+		"application/zip",
+		"application/gzip",
+		"application/x-gzip",
+		"font/woff2",
+	} {
+		if strings.HasPrefix(lower, prefix) {
+			return false
+		}
+	}
+	return true
+}
+
+type gzipResponseWriter struct {
+	http.ResponseWriter
+	gz          *gzip.Writer
+	wroteHeader bool
+	compressing bool
+}
+
+func (g *gzipResponseWriter) decideCompression(statusCode int) {
+	if g.wroteHeader {
+		return
+	}
+	g.wroteHeader = true
+
+	if statusCode < 200 || statusCode == http.StatusNoContent || statusCode == http.StatusNotModified {
+		g.ResponseWriter.WriteHeader(statusCode)
+		return
+	}
+
+	h := g.Header()
+	if h.Get("Content-Encoding") != "" || !isCompressibleContentType(h.Get("Content-Type")) {
+		g.ResponseWriter.WriteHeader(statusCode)
+		return
+	}
+
+	h.Del("Content-Length")
+	h.Set("Content-Encoding", "gzip")
+	gz := gzipWriterPool.Get().(*gzip.Writer)
+	gz.Reset(g.ResponseWriter)
+	g.gz = gz
+	g.compressing = true
+	g.ResponseWriter.WriteHeader(statusCode)
+}
+
+func (g *gzipResponseWriter) WriteHeader(statusCode int) {
+	g.decideCompression(statusCode)
+}
+
+func (g *gzipResponseWriter) Write(p []byte) (int, error) {
+	if !g.wroteHeader {
+		if g.Header().Get("Content-Type") == "" && len(p) > 0 {
+			g.Header().Set("Content-Type", http.DetectContentType(p))
+		}
+		g.decideCompression(http.StatusOK)
+	}
+	if g.compressing && g.gz != nil {
+		return g.gz.Write(p)
+	}
+	return g.ResponseWriter.Write(p)
+}
+
+func (g *gzipResponseWriter) Flush() {
+	if g.compressing && g.gz != nil {
+		_ = g.gz.Flush()
+	}
+	if f, ok := g.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (g *gzipResponseWriter) Unwrap() http.ResponseWriter {
+	return g.ResponseWriter
+}
+
+func (g *gzipResponseWriter) close() {
+	if g.gz != nil {
+		_ = g.gz.Close()
+		g.gz.Reset(io.Discard)
+		gzipWriterPool.Put(g.gz)
+		g.gz = nil
+	}
+}
+
+// gzipMiddleware 提供基於 sync.Pool 的條件式 Gzip 壓縮：
+// 嚴格跳過 SSE 串流（/ai/chat 與 text/event-stream）、已壓縮二進位副檔名與 204/304，並完整透傳 http.Flusher。
+func gzipMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead ||
+			strings.Contains(r.URL.Path, "/ai/chat") ||
+			strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/event-stream") ||
+			r.Header.Get("Upgrade") != "" ||
+			hasPrecompressedExtension(r.URL.Path) {
+			next.ServeHTTP(w, r)
+			return
+		}
+
+		ensureVaryHeader(w.Header(), "Accept-Encoding")
+		if !acceptsGzipEncoding(r.Header.Get("Accept-Encoding")) {
+			next.ServeHTTP(w, r)
+			return
+		}
+
+		gw := &gzipResponseWriter{ResponseWriter: w}
+		defer gw.close()
+		next.ServeHTTP(gw, r)
+	})
+}
+
+func parseValidIPString(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if addr, err := netip.ParseAddr(trimmed); err == nil {
+		return addr.WithZone("").Unmap().String()
+	}
+	return ""
+}
+
+// trustedRealIPMiddleware 僅在可信反代環境（TRUST_PROXY=true 或 FLY_APP_NAME 非空）下採用 Fly-Client-IP / X-Forwarded-For；
+// 其餘情境嚴格保留原始 r.RemoteAddr，徹底封堵偽造標頭繞過 Rate Limit 的漏洞。
+func trustedRealIPMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isTrustedProxyEnv() {
+			if ip := parseValidIPString(r.Header.Get("Fly-Client-IP")); ip != "" {
+				r.RemoteAddr = ip
+			} else if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+				for _, part := range strings.Split(xff, ",") {
+					if ip := parseValidIPString(part); ip != "" {
+						r.RemoteAddr = ip
+						break
+					}
+				}
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func extractClientIP(r *http.Request) string {
+	remote := strings.TrimSpace(r.RemoteAddr)
+	if remote == "" {
+		return "unknown"
+	}
+	if host, _, err := net.SplitHostPort(remote); err == nil && host != "" {
+		return host
+	}
+	return remote
+}
+
+type tokenBucket struct {
+	tokens     float64
+	lastRefill time.Time
+	lastSeen   time.Time
+}
+
+type ipRateLimiter struct {
+	mu         sync.Mutex
+	buckets    map[string]*tokenBucket
+	ratePerSec float64
+	burst      float64
+	nowFunc    func() time.Time
+}
+
+const (
+	rateLimitCleanupInterval = 5 * time.Minute
+	rateLimitIdleTTL         = 15 * time.Minute
+	rateLimitMaxBuckets      = 50000
+)
+
+func newIPRateLimiter(ctx context.Context, perMinute int, burst int) *ipRateLimiter {
+	return newIPRateLimiterWithClock(ctx, perMinute, burst, time.Now)
+}
+
+func newIPRateLimiterWithClock(ctx context.Context, perMinute int, burst int, nowFn func() time.Time) *ipRateLimiter {
+	if perMinute <= 0 {
+		perMinute = 60
+	}
+	if burst <= 0 {
+		burst = perMinute
+	}
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	rl := &ipRateLimiter{
+		buckets:    make(map[string]*tokenBucket),
+		ratePerSec: float64(perMinute) / 60.0,
+		burst:      float64(burst),
+		nowFunc:    nowFn,
+	}
+	if ctx != nil {
+		go rl.cleanupLoop(ctx)
+	}
+	return rl
+}
+
+func (rl *ipRateLimiter) cleanupLoop(ctx context.Context) {
+	ticker := time.NewTicker(rateLimitCleanupInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			rl.evictIdle(rl.nowFunc())
+		}
+	}
+}
+
+func (rl *ipRateLimiter) evictIdle(now time.Time) {
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	rl.evictIdleLocked(now)
+}
+
+func (rl *ipRateLimiter) evictIdleLocked(now time.Time) {
+	for ip, b := range rl.buckets {
+		if now.Sub(b.lastSeen) > rateLimitIdleTTL {
+			delete(rl.buckets, ip)
+		}
+	}
+}
+
+func (rl *ipRateLimiter) Allow(ip string) (bool, int) {
+	now := rl.nowFunc()
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+
+	b, exists := rl.buckets[ip]
+	if !exists {
+		if len(rl.buckets) >= rateLimitMaxBuckets {
+			rl.evictIdleLocked(now)
+			// 若仍達上限，安全降級拒絕極端洪峰新鍵避免 OOM
+			if len(rl.buckets) >= rateLimitMaxBuckets {
+				return false, 1
+			}
+		}
+		rl.buckets[ip] = &tokenBucket{
+			tokens:     rl.burst - 1.0,
+			lastRefill: now,
+			lastSeen:   now,
+		}
+		return true, 0
+	}
+
+	elapsed := now.Sub(b.lastRefill).Seconds()
+	if elapsed > 0 {
+		b.tokens = math.Min(rl.burst, b.tokens+elapsed*rl.ratePerSec)
+		b.lastRefill = now
+	}
+	b.lastSeen = now
+
+	if b.tokens >= 1.0 {
+		b.tokens -= 1.0
+		return true, 0
+	}
+
+	waitSec := int(math.Ceil((1.0 - b.tokens) / rl.ratePerSec))
+	if waitSec < 1 {
+		waitSec = 1
+	}
+	return false, waitSec
+}
+
+func rateLimitMiddleware(limiter *ipRateLimiter) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if limiter == nil {
+				next.ServeHTTP(w, r)
+				return
+			}
+			ip := extractClientIP(r)
+			allowed, retryAfter := limiter.Allow(ip)
+			if !allowed {
+				w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = w.Write([]byte(`{"error":"請求過於頻繁，請稍後再試"}`))
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+// discoveryStaticFiles 為明確白名單放行的 SEO / AI / ARD 探索靜態檔案。
+// 這些路徑一律直讀實體檔，若檔案缺失嚴格回傳 404 Not Found，絕不落入 SPA index.html fallback。
+var discoveryStaticFiles = map[string]string{
+	"/robots.txt":                       "text/plain; charset=utf-8",
+	"/llms.txt":                         "text/markdown; charset=utf-8",
+	"/sitemap.xml":                      "application/xml; charset=utf-8",
+	"/manifest.webmanifest":             "application/manifest+json; charset=utf-8",
+	"/.well-known/ard.json":             "application/json; charset=utf-8",
+	"/.well-known/ai-catalog.json":      "application/json; charset=utf-8",
+	"/.well-known/mcp/server-card.json": "application/json; charset=utf-8",
+}
+
+var dailyCachedStaticFiles = map[string]bool{
+	"/logo.svg":      true,
+	"/favicon.svg":   true,
+	"/favicon.png":   true,
+	"/favicon.ico":   true,
+	"/theme-init.js": true,
+}
+
+func hasRawTraversalOrControl(rawPath string) bool {
+	if strings.ContainsAny(rawPath, "\\\x00") {
+		return true
+	}
+	for _, seg := range strings.Split(rawPath, "/") {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+func hasHiddenPathSegment(p string) bool {
+	for _, seg := range strings.Split(p, "/") {
+		if seg != "" && strings.HasPrefix(seg, ".") {
+			return true
+		}
+	}
+	return false
+}
+
+// newStaticFileHandler 透過 Go 1.26 os.OpenRoot 建立抗 symlink 逃逸與目錄穿越的靜態資源與 SPA 處理器。
+func newStaticFileHandler(absStatic string) (http.Handler, func() error, error) {
+	root, err := os.OpenRoot(absStatic)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	serveFromRoot := func(w http.ResponseWriter, req *http.Request, relPath string, contentType string, cacheControl string, extraLink string) bool {
+		f, openErr := root.Open(relPath)
+		if openErr != nil {
+			return false
+		}
+		defer f.Close()
+
+		info, statErr := f.Stat()
+		if statErr != nil || info.IsDir() {
+			return false
+		}
+		if contentType != "" {
+			w.Header().Set("Content-Type", contentType)
+		}
+		if cacheControl != "" {
+			w.Header().Set("Cache-Control", cacheControl)
+		}
+		if extraLink != "" {
+			w.Header().Set("Link", extraLink)
+		}
+		http.ServeContent(w, req, info.Name(), info.ModTime(), f)
+		return true
+	}
+
+	serveIndexHTML := func(w http.ResponseWriter, req *http.Request) {
+		if !serveFromRoot(
+			w,
+			req,
+			"index.html",
+			"text/html; charset=utf-8",
+			"no-cache, must-revalidate",
+			`</.well-known/ard.json>; rel="ard"`,
+		) {
+			http.NotFound(w, req)
+		}
+	}
+
+	h := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		rawPath := req.URL.Path
+		if hasRawTraversalOrControl(rawPath) {
+			http.NotFound(w, req)
+			return
+		}
+
+		cleanPath := path.Clean("/" + rawPath)
+
+		// 1. SEO / AI / ARD 白名單探索檔：直讀實體檔並回傳精準 MIME，缺失回 404 絕不 fallback 至 index.html
+		if ct, isDiscovery := discoveryStaticFiles[cleanPath]; isDiscovery {
+			rel := strings.TrimPrefix(cleanPath, "/")
+			if !serveFromRoot(w, req, rel, ct, "public, max-age=3600", "") {
+				http.NotFound(w, req)
+			}
+			return
+		}
+
+		// 2. 嚴格拒絕所有以 '.' 開頭的隱藏檔案與未列入白名單的 /.well-known/* 路徑
+		if hasHiddenPathSegment(rawPath) || hasHiddenPathSegment(cleanPath) {
+			http.NotFound(w, req)
+			return
+		}
+
+		// 3. 主站首頁與 /index.html：使用 no-cache, must-revalidate（啟用 BFCache）並附帶 ARD Link 探索標頭
+		if cleanPath == "/" || cleanPath == "/index.html" {
+			serveIndexHTML(w, req)
+			return
+		}
+
+		// 4. 嘗試自 os.Root 安全讀取實體靜態檔，依資源特性設定快取策略
+		rel := strings.TrimPrefix(cleanPath, "/")
+		cacheControl := ""
+		switch {
+		case strings.HasPrefix(cleanPath, "/assets/"):
+			cacheControl = "public, max-age=31536000, immutable"
+		case dailyCachedStaticFiles[cleanPath]:
+			cacheControl = "public, max-age=86400"
+		case cleanPath == "/sw.js":
+			cacheControl = "no-cache, must-revalidate"
+		}
+
+		if serveFromRoot(w, req, rel, "", cacheControl, "") {
+			return
+		}
+
+		// 遺失的 /assets/* 資源回 404，避免瀏覽器將 SPA HTML 當作 JS/CSS 解析
+		if strings.HasPrefix(cleanPath, "/assets/") {
+			http.NotFound(w, req)
+			return
+		}
+
+		// 5. 其餘前端 SPA 客戶端路由回傳 index.html
+		serveIndexHTML(w, req)
+	})
+
+	return h, root.Close, nil
 }
 
 var mainAttachmentIDPattern = regexp.MustCompile(`att-[0-9a-fA-F]{8,64}`)

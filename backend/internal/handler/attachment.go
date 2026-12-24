@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -12,7 +13,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"strconv"
 	"strings"
 	"time"
 
@@ -34,12 +34,13 @@ type AttachmentHandler struct {
 
 // AttachmentMeta 儲存附件的元資料
 type AttachmentMeta struct {
-	ID          string    `json:"id"`
-	FileName    string    `json:"fileName"`
-	FileSize    int64     `json:"fileSize"`
-	ContentType string    `json:"contentType"`
-	UploadedAt  time.Time `json:"uploadedAt"`
-	WorkspaceID string    `json:"workspaceId"`
+	ID             string    `json:"id"`
+	FileName       string    `json:"fileName"`
+	StoredFileName string    `json:"storedFileName,omitempty"`
+	FileSize       int64     `json:"fileSize"`
+	ContentType    string    `json:"contentType"`
+	UploadedAt     time.Time `json:"uploadedAt"`
+	WorkspaceID    string    `json:"workspaceId"`
 }
 
 // isSafeAttachmentID 僅允許標準 att-<hex> 格式，徹底阻斷路徑穿越與 Glob 萬用字元 (*, ?, [)
@@ -98,29 +99,57 @@ func (h *AttachmentHandler) attachmentsDir(wsID string) string {
 	return filepath.Join(h.DataDir, "workspaces", wsID, "attachments")
 }
 
+// sniffAndSanitizeAttachmentContentType 結合宣告 Content-Type 與實際前 512 bytes 內容嗅探，
+// 防止將 HTML/SVG/XML/JS 惡意偽裝為 image/* 上傳造成儲存型 XSS。
+func sniffAndSanitizeAttachmentContentType(declared string, head []byte) string {
+	safeDeclared := sanitizeAttachmentContentType(declared)
+	if len(head) == 0 {
+		return safeDeclared
+	}
+	detected := strings.ToLower(strings.TrimSpace(strings.SplitN(http.DetectContentType(head), ";", 2)[0]))
+	if sanitizeAttachmentContentType(detected) == "application/octet-stream" && detected != "application/octet-stream" {
+		return "application/octet-stream"
+	}
+	trimmedHead := strings.ToLower(strings.TrimSpace(string(head)))
+	// 移除 UTF-8 BOM 檢查標記語言或腳本開頭
+	trimmedHead = strings.TrimPrefix(trimmedHead, "\xef\xbb\xbf")
+	for _, prefix := range []string{"<svg", "<?xml", "<!doctype html", "<html", "<script", "<iframe", "<body"} {
+		if strings.HasPrefix(trimmedHead, prefix) {
+			return "application/octet-stream"
+		}
+	}
+	if strings.HasPrefix(safeDeclared, "image/") && !strings.HasPrefix(detected, "image/") && detected != "application/octet-stream" {
+		return "application/octet-stream"
+	}
+	if safeDeclared == "application/octet-stream" {
+		return safeDeclared
+	}
+	return safeDeclared
+}
+
 // UploadAttachment 處理檔案上傳請求並同步持久化至 Cloudflare R2
 // POST /api/v1/workspaces/{ws}/attachments
 func (h *AttachmentHandler) UploadAttachment(w http.ResponseWriter, r *http.Request) {
 	wsID := chi.URLParam(r, "ws")
 	if !isSafeDocID(wsID) {
-		http.Error(w, "invalid workspace id", http.StatusBadRequest)
+		writeErr(w, http.StatusBadRequest, "invalid workspace id")
 		return
 	}
 
-	// 限制請求體與檔案上限 (50MB)，並確保請求結束時清理 MultipartForm 暫存檔
+	// 限制請求體上限 50MB，同時將 Multipart 記憶體緩衝限縮為 4MB 防多併發上傳 OOM（超量自動寫入磁碟暫存並清理）
 	r.Body = http.MaxBytesReader(w, r.Body, 52<<20)
-	parseErr := r.ParseMultipartForm(50 << 20)
+	parseErr := r.ParseMultipartForm(4 << 20)
 	if r.MultipartForm != nil {
 		defer r.MultipartForm.RemoveAll()
 	}
 	if parseErr != nil {
-		http.Error(w, "file too large or invalid form data", http.StatusBadRequest)
+		writeErr(w, http.StatusBadRequest, "file too large or invalid form data")
 		return
 	}
 
 	file, header, err := r.FormFile("file")
 	if err != nil {
-		http.Error(w, "missing file field", http.StatusBadRequest)
+		writeErr(w, http.StatusBadRequest, "missing file field")
 		return
 	}
 	defer file.Close()
@@ -128,7 +157,7 @@ func (h *AttachmentHandler) UploadAttachment(w http.ResponseWriter, r *http.Requ
 	// 生成唯一附件 ID
 	idBytes := make([]byte, 8)
 	if _, err := rand.Read(idBytes); err != nil {
-		http.Error(w, "failed to generate id", http.StatusInternalServerError)
+		writeErr(w, http.StatusInternalServerError, "failed to generate id")
 		return
 	}
 	attachmentID := "att-" + hex.EncodeToString(idBytes)
@@ -136,7 +165,7 @@ func (h *AttachmentHandler) UploadAttachment(w http.ResponseWriter, r *http.Requ
 	// 建立附件目錄
 	dir := h.attachmentsDir(wsID)
 	if err := os.MkdirAll(dir, 0755); err != nil {
-		http.Error(w, "failed to create directory", http.StatusInternalServerError)
+		writeErr(w, http.StatusInternalServerError, "failed to create directory")
 		return
 	}
 
@@ -154,32 +183,42 @@ func (h *AttachmentHandler) UploadAttachment(w http.ResponseWriter, r *http.Requ
 		safeExt = ""
 	}
 
+	// 讀取前 512 bytes 進行實際內容 MIME 二次嗅探驗證
+	sniffBuf := make([]byte, 512)
+	nSniff, sniffErr := io.ReadFull(file, sniffBuf)
+	if sniffErr != nil && sniffErr != io.EOF && sniffErr != io.ErrUnexpectedEOF {
+		writeErr(w, http.StatusBadRequest, "failed to read file content")
+		return
+	}
+	sniffBuf = sniffBuf[:nSniff]
+
 	// 儲存檔案到磁碟；寫入或關閉失敗時立即移除半殘檔案
 	storedFileName := attachmentID + safeExt
 	destPath := filepath.Join(dir, storedFileName)
 	dest, err := os.Create(destPath)
 	if err != nil {
-		http.Error(w, "failed to create file", http.StatusInternalServerError)
+		writeErr(w, http.StatusInternalServerError, "failed to create file")
 		return
 	}
 
-	written, copyErr := io.Copy(dest, file)
+	written, copyErr := io.Copy(dest, io.MultiReader(bytes.NewReader(sniffBuf), file))
 	closeErr := dest.Close()
 	if copyErr != nil || closeErr != nil {
 		_ = os.Remove(destPath)
-		http.Error(w, "failed to write file", http.StatusInternalServerError)
+		writeErr(w, http.StatusInternalServerError, "failed to write file")
 		return
 	}
 
-	// 儲存元資料 JSON
-	safeContentType := sanitizeAttachmentContentType(header.Header.Get("Content-Type"))
+	// 儲存元資料 JSON（記錄 StoredFileName 免除每次下載 os.ReadDir）
+	safeContentType := sniffAndSanitizeAttachmentContentType(header.Header.Get("Content-Type"), sniffBuf)
 	meta := AttachmentMeta{
-		ID:          attachmentID,
-		FileName:    safeDisplayName,
-		FileSize:    written,
-		ContentType: safeContentType,
-		UploadedAt:  time.Now(),
-		WorkspaceID: wsID,
+		ID:             attachmentID,
+		FileName:       safeDisplayName,
+		StoredFileName: storedFileName,
+		FileSize:       written,
+		ContentType:    safeContentType,
+		UploadedAt:     time.Now(),
+		WorkspaceID:    wsID,
 	}
 
 	metaFileName := attachmentID + ".meta.json"
@@ -217,16 +256,11 @@ func (h *AttachmentHandler) UploadAttachment(w http.ResponseWriter, r *http.Requ
 
 	log.Printf("[AttachmentHandler] Uploaded: ws=%s id=%s name=%s size=%d", wsID, attachmentID, safeDisplayName, written)
 
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(map[string]interface{}{
-		"code": 0,
-		"data": map[string]interface{}{
-			"id":          attachmentID,
-			"fileName":    safeDisplayName,
-			"fileSize":    written,
-			"contentType": meta.ContentType,
-		},
+	writeOK(w, map[string]interface{}{
+		"id":          attachmentID,
+		"fileName":    safeDisplayName,
+		"fileSize":    written,
+		"contentType": meta.ContentType,
 	})
 }
 
@@ -367,8 +401,21 @@ func (h *AttachmentHandler) DownloadAttachment(w http.ResponseWriter, r *http.Re
 		_ = json.Unmarshal(metaBytes, &meta)
 	}
 
-	// 以目錄列舉精確檔名比對取代 filepath.Glob，徹底阻斷萬用字元越權下載 (如 GET /attachments/*)
-	filePath := findLocalAttachmentFile(dir, attachmentID)
+	// 優先直接透過 .meta.json 紀錄的 storedFileName 精準定位，免除每次下載 os.ReadDir；舊資料無此欄位時優雅回退
+	var filePath string
+	if stored := strings.TrimSpace(meta.StoredFileName); stored != "" &&
+		filepath.Base(stored) == stored &&
+		!strings.Contains(stored, "..") &&
+		(stored == attachmentID || strings.HasPrefix(stored, attachmentID+".")) &&
+		stored != attachmentID+".meta.json" {
+		cand := filepath.Join(dir, stored)
+		if info, statErr := os.Stat(cand); statErr == nil && !info.IsDir() {
+			filePath = cand
+		}
+	}
+	if filePath == "" {
+		filePath = findLocalAttachmentFile(dir, attachmentID)
+	}
 	if filePath == "" && h.R2Publisher != nil {
 		r2Ctx, cancel := context.WithTimeout(r.Context(), defaultR2SyncTimeout)
 		fetchedPath, fetchedMeta, ok := fetchAttachmentFromR2(r2Ctx, h.DataDir, h.R2Publisher, wsID, attachmentID)
@@ -382,20 +429,24 @@ func (h *AttachmentHandler) DownloadAttachment(w http.ResponseWriter, r *http.Re
 	}
 
 	if filePath == "" {
-		http.Error(w, "attachment not found", http.StatusNotFound)
+		writeErr(w, http.StatusNotFound, "attachment not found")
 		return
 	}
 
 	f, err := os.Open(filePath)
 	if err != nil {
-		http.Error(w, "failed to open attachment", http.StatusInternalServerError)
+		writeErr(w, http.StatusInternalServerError, "failed to open attachment")
 		return
 	}
 	defer f.Close()
 
-	fi, _ := f.Stat()
+	fi, statErr := f.Stat()
+	if statErr != nil || fi.IsDir() {
+		writeErr(w, http.StatusNotFound, "attachment not found")
+		return
+	}
 
-	// 設定防嗅探、防 CRLF 注入的安全下載標頭
+	// 設定防嗅探、防 CRLF 注入的安全下載標頭與 ETag，透過 http.ServeContent 原生支援 304 Not Modified 與 Range 斷點續傳
 	fileName := sanitizeAttachmentHeaderFilename(meta.FileName)
 	if meta.FileName == "" {
 		fileName = sanitizeAttachmentHeaderFilename(filepath.Base(filePath))
@@ -405,12 +456,10 @@ func (h *AttachmentHandler) DownloadAttachment(w http.ResponseWriter, r *http.Re
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, fileName))
-	if fi != nil {
-		w.Header().Set("Content-Length", strconv.FormatInt(fi.Size(), 10))
-	}
 	w.Header().Set("Cache-Control", "private, max-age=3600")
+	w.Header().Set("ETag", fmt.Sprintf(`"%s-%d-%d"`, attachmentID, fi.Size(), fi.ModTime().UnixNano()))
 
-	_, _ = io.Copy(w, f)
+	http.ServeContent(w, r, fileName, fi.ModTime(), f)
 }
 
 func collectAttachmentIDsFromAny(v interface{}, seen map[string]bool) {
@@ -517,8 +566,19 @@ func rewriteDocAttachmentWorkspaceURLs(doc *model.Document, srcWsID, dstWsID str
 	return changed
 }
 
-// collectWorkspaceReferencedAttachmentIDsLocked 掃描工作區內所有剩餘磁碟文件所引用的附件 ID 集合
+// collectWorkspaceReferencedAttachmentIDsLocked 優先透過 SQLite doc_attachments_idx 反查表 O(1) 取得所有仍被引用之附件 ID；
+// 僅在索引尚未就緒或發生異常時才回退掃描磁碟 docs/*.json。
 func collectWorkspaceReferencedAttachmentIDsLocked(dataDir, wsID string) map[string]bool {
+	if idx, err := storage.GetWorkspaceIndex(dataDir, wsID); err == nil {
+		if attSet, indexed, qErr := idx.ListReferencedAttachmentIDs(); qErr == nil && indexed {
+			referenced := make(map[string]bool, len(attSet))
+			for attID := range attSet {
+				referenced[attID] = true
+			}
+			return referenced
+		}
+	}
+
 	referenced := make(map[string]bool)
 	docsDir := filepath.Join(dataDir, "workspaces", wsID, "docs")
 	entries, err := os.ReadDir(docsDir)

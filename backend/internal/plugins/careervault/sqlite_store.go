@@ -247,10 +247,11 @@ type VaultStore struct {
 
 	lastAccessNs atomic.Int64
 
-	mu       sync.Mutex
-	db       *sql.DB
-	fileInfo os.FileInfo
-	closed   bool
+	mu            sync.Mutex
+	db            *sql.DB
+	fileInfo      os.FileInfo
+	lastKnownSize int64
+	closed        bool
 }
 
 func (s *VaultStore) touch() {
@@ -277,6 +278,7 @@ func (s *VaultStore) Close() {
 		_ = s.db.Close()
 		s.db = nil
 		s.fileInfo = nil
+		s.lastKnownSize = 0
 	}
 }
 
@@ -288,6 +290,7 @@ func (s *VaultStore) closeConnectionOnly() {
 		_ = s.db.Close()
 		s.db = nil
 		s.fileInfo = nil
+		s.lastKnownSize = 0
 	}
 }
 
@@ -301,12 +304,12 @@ func hasValidSQLiteHeaderFile(path string) bool {
 		return false
 	}
 	defer f.Close()
-	buf := make([]byte, len(sqliteMagicHeader))
-	n, err := f.Read(buf)
+	var buf [16]byte
+	n, err := f.Read(buf[:])
 	if err != nil || n < len(sqliteMagicHeader) {
 		return false
 	}
-	return bytes.Equal(buf, sqliteMagicHeader)
+	return bytes.Equal(buf[:len(sqliteMagicHeader)], sqliteMagicHeader)
 }
 
 func removeSQLiteSidecars(dbPath string) {
@@ -345,12 +348,27 @@ func (s *VaultStore) ensureReadyLocked() error {
 	}
 	if s.db != nil {
 		fi, statErr := os.Stat(s.dbPath)
-		if statErr == nil && s.fileInfo != nil && os.SameFile(fi, s.fileInfo) && hasValidSQLiteHeaderFile(s.dbPath) {
-			return nil
+		if statErr == nil && s.fileInfo != nil && os.SameFile(fi, s.fileInfo) {
+			sz := fi.Size()
+			if sz >= int64(len(sqliteMagicHeader)) {
+				// 連線活躍且同一 inode 未異常縮小，跳過每次查詢重複 os.Open(16B) 標頭讀取
+				if s.lastKnownSize == 0 || sz >= s.lastKnownSize {
+					if sz > s.lastKnownSize {
+						s.lastKnownSize = sz
+					}
+					return nil
+				}
+				// 檔案尺寸縮小（可能為外部覆寫短檔或 VACUUM），補驗 16B SQLite 標頭
+				if hasValidSQLiteHeaderFile(s.dbPath) {
+					s.lastKnownSize = sz
+					return nil
+				}
+			}
 		}
 		_ = s.db.Close()
 		s.db = nil
 		s.fileInfo = nil
+		s.lastKnownSize = 0
 	}
 
 	dir := filepath.Dir(s.dbPath)
@@ -373,7 +391,10 @@ func (s *VaultStore) ensureReadyLocked() error {
 				if healthy, reason := checkVaultSQLiteHealth(db); healthy {
 					if initErr := initVaultSchema(db); initErr == nil {
 						s.db = db
-						s.fileInfo, _ = os.Stat(s.dbPath)
+						if fi, err := os.Stat(s.dbPath); err == nil {
+							s.fileInfo = fi
+							s.lastKnownSize = fi.Size()
+						}
 						return nil
 					}
 				} else {
@@ -395,7 +416,10 @@ func (s *VaultStore) ensureReadyLocked() error {
 		return fmt.Errorf("初始化 vault.sqlite Schema 失敗: %w", err)
 	}
 	s.db = db
-	s.fileInfo, _ = os.Stat(s.dbPath)
+	if fi, err := os.Stat(s.dbPath); err == nil {
+		s.fileInfo = fi
+		s.lastKnownSize = fi.Size()
+	}
 	return nil
 }
 
@@ -439,6 +463,9 @@ func openVaultSQLiteDB(dbPath string) (*sql.DB, error) {
 		"PRAGMA synchronous = NORMAL;",
 		"PRAGMA busy_timeout = 5000;",
 		"PRAGMA temp_store = MEMORY;",
+		"PRAGMA cache_size = -8000;",
+		"PRAGMA mmap_size = 33554432;",
+		"PRAGMA journal_size_limit = 67108864;",
 		"PRAGMA foreign_keys = ON;",
 	}
 	for _, p := range pragmas {

@@ -23,6 +23,19 @@ function dispatchPointerClick(el: Element) {
   el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }));
 }
 
+async function waitForAnimationFrames(frames = 2) {
+  for (let i = 0; i < frames; i++) {
+    await new Promise<void>((resolve) => {
+      if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+        window.requestAnimationFrame(() => resolve());
+      } else {
+        setTimeout(resolve, 16);
+      }
+    });
+  }
+  await waitNextTick();
+}
+
 describe('TableBlockItem - 單擊選取 / 再點進入編輯 互動回歸測試', () => {
   let unmountFn: (() => void) | null = null;
   let extraCleanup: (() => void) | null = null;
@@ -71,7 +84,7 @@ describe('TableBlockItem - 單擊選取 / 再點進入編輯 互動回歸測試'
 
     // 2. 在已選中的狀態下再點一下：立即進入編輯模式
     dispatchPointerClick(targetCell);
-    await waitNextTick();
+    await waitForAnimationFrames(2);
 
     const input = container.querySelector('.nui-table-editing-card-input') as HTMLInputElement | null;
     expect(input).not.toBeNull();
@@ -278,7 +291,7 @@ describe('TableBlockItem - 單擊選取 / 再點進入編輯 互動回歸測試'
 
     // 雙擊進入編輯態
     targetCell.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
-    await waitNextTick();
+    await waitForAnimationFrames(2);
 
     // 1. 儲存格本體掛載 --editing 高亮類名且不顯示填滿控點
     expect(targetCell.classList.contains('nui-mini-table__cell--editing')).toBe(true);
@@ -603,8 +616,7 @@ describe('OutlineSidebar - 視窗區塊 ScrollSpy 高亮與側邊欄自動位移
   }
 
   async function flushAnimationFrames() {
-    await new Promise((resolve) => setTimeout(resolve, 40));
-    await waitNextTick();
+    await waitForAnimationFrames(2);
   }
 
   it('TC-OUTLINE-SPY-01: 視窗捲動時高亮對應標題與卡片區塊（含 aria-current 與底端短章節）', async () => {

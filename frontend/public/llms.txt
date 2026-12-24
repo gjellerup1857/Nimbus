@@ -1,0 +1,18 @@
+# Nraft.do
+
+> Nraft.do is a fast, modern personal and team knowledge base workspace combining a native block note editor, Markdown support, task management, calendar scheduling, interactive knowledge graph & mind map, AI assistant, and Model Context Protocol (MCP) integration.
+
+## Core Capabilities
+
+- **Block Knowledge Editor**: Native high-speed rich block editor supporting headings, paragraphs, checklists, tables, callouts, code blocks, math, Mermaid diagrams, Kanban boards, nested sub-pages, and bidirectional links.
+- **Tasks & Calendar**: Unified task inbox, Kanban views, daily notes, reminders, and calendar scheduling synchronized across workspaces.
+- **Knowledge Graph & AI**: Real-time link graph and mind map visualization paired with an integrated AI writing and workspace Q&A assistant.
+- **MCP Integration**: Standards-compliant Model Context Protocol (MCP) JSON-RPC 2.0 endpoint enabling AI agents to list, read, search, and create workspace documents securely.
+
+## Agent & API Resources
+
+- [Nraft.do Web App](/): Main interactive knowledge workspace application.
+- [ARD Manifest](/.well-known/ard.json): Agentic Resource Discovery (ARD v0.91) manifest for AI agent registries.
+- [AI Catalog](/.well-known/ai-catalog.json): Identical AI Catalog discovery manifest at the canonical well-known path.
+- [MCP Server Card](/.well-known/mcp/server-card.json): Structured Model Context Protocol server descriptor and tool definitions.
+- [Sitemap](/sitemap.xml): XML sitemap of public entry URLs.

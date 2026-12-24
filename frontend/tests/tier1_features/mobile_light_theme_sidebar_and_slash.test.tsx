@@ -65,8 +65,14 @@ function resetThemeDom() {
   root.removeAttribute('data-resolved-theme');
   root.removeAttribute('data-accent');
   root.style.colorScheme = '';
+  root.style.backgroundColor = '';
   document.body.className = '';
-  document.head.querySelectorAll('meta[name="color-scheme"], meta[name="theme-color"]').forEach((el) => el.remove());
+  document.body.style.backgroundColor = '';
+  document.head
+    .querySelectorAll(
+      'meta[name="color-scheme"], meta[name="theme-color"], meta[name="apple-mobile-web-app-status-bar-style"]'
+    )
+    .forEach((el) => el.remove());
 }
 
 function setViewportSize(width: number, height: number) {
@@ -162,42 +168,56 @@ describe('手機淺色主題防禦、首頁插件/標籤、抽屜導航、TabBar
   // 問題 1：手機淺色主題防禦
   // ============================================================================
   describe('問題 1：手機淺色主題防禦 (theme-color / body class / SCSS 選擇器收斂)', () => {
-    it('TC-MLTS-01: 系統深色偏好下強制套用 light 主題時，正確同步 theme-color (#F0F4F9)、data-resolved-theme 與 html/body class；切至 dark 則為 #1E1F20', () => {
+    it('TC-MLTS-01: 系統深色偏好下強制套用 light 主題時，正確鎖定 only light、html/body 根底色 (#F0F4F9)、theme-color 與狀態列樣式；切至 dark 則為 #1E1F20 與 black-translucent', () => {
       mockMatchMedia(true);
 
       applyThemeAndAccent('light', '#0b57d0');
       const root = document.documentElement;
       const themeColorMeta = document.querySelector('meta[name="theme-color"]');
       const colorSchemeMeta = document.querySelector('meta[name="color-scheme"]');
+      const appleStatusBarMeta = document.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]');
 
       expect(root.getAttribute('data-theme')).toBe('light');
       expect(root.getAttribute('data-resolved-theme')).toBe('light');
+      expect(root.style.colorScheme).toBe('only light');
+      expect(root.style.backgroundColor).toBe('#F0F4F9');
+      expect(document.body.style.backgroundColor).toBe('#F0F4F9');
       expect(root.classList.contains('light-theme')).toBe(true);
       expect(root.classList.contains('dark-theme')).toBe(false);
       expect(document.body.classList.contains('light-theme')).toBe(true);
       expect(document.body.classList.contains('dark-theme')).toBe(false);
       expect(themeColorMeta?.getAttribute('content')).toBe('#F0F4F9');
-      expect(colorSchemeMeta?.getAttribute('content')).toBe('light');
+      expect(colorSchemeMeta?.getAttribute('content')).toBe('only light');
+      expect(appleStatusBarMeta?.getAttribute('content')).toBe('default');
 
       applyThemeAndAccent('dark', '#0b57d0');
       expect(root.getAttribute('data-theme')).toBe('dark');
       expect(root.getAttribute('data-resolved-theme')).toBe('dark');
+      expect(root.style.colorScheme).toBe('dark');
+      expect(root.style.backgroundColor).toBe('#1E1F20');
+      expect(document.body.style.backgroundColor).toBe('#1E1F20');
       expect(root.classList.contains('dark-theme')).toBe(true);
       expect(root.classList.contains('light-theme')).toBe(false);
       expect(document.body.classList.contains('dark-theme')).toBe(true);
       expect(document.body.classList.contains('light-theme')).toBe(false);
       expect(document.querySelector('meta[name="theme-color"]')?.getAttribute('content')).toBe('#1E1F20');
       expect(document.querySelector('meta[name="color-scheme"]')?.getAttribute('content')).toBe('dark');
+      expect(
+        document.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]')?.getAttribute('content')
+      ).toBe('black-translucent');
     });
 
-    it('TC-MLTS-02: _tokens_gemini.scss 已將 :has(...) 與 [data-resolved-theme="light"] 拆為獨立規則，且 5 支核心樣式表皆不存在裸 [data-resolved-theme="dark"]', () => {
+    it('TC-MLTS-02: _tokens_gemini.scss 已宣告獨立 only light 規則與 :has(...) 拆行，且全專案樣式表皆不存在裸 [data-resolved-theme="dark"]', () => {
       const tokensPath = path.join(STYLES_DIR, '_tokens_gemini.scss');
       const tokensRaw = fs.readFileSync(tokensPath, 'utf-8');
       const tokensClean = stripScssComments(tokensRaw);
 
-      // 確認 :has(...) 與 [data-resolved-theme="light"] / "dark" 均各自獨立存在
+      // 確認獨立 only light 與 :has(...) / [data-resolved-theme="light"|"dark"] 均各自獨立存在
+      expect(tokensClean).toMatch(
+        /&:has\(\s*>\s*head\s*>\s*meta\[name="color-scheme"\]\[content="only light"\]\s*\)\s*\{[^}]*color-scheme:\s*only light;/s
+      );
       expect(tokensClean).toMatch(/&:has\([^)]*meta\[name="color-scheme"\]\[content="light"\]\)\s*\{/);
-      expect(tokensClean).toMatch(/&\[data-resolved-theme="light"\][^{]*\{/);
+      expect(tokensClean).toMatch(/&\[data-resolved-theme="light"\][^{]*\{[^}]*color-scheme:\s*only light;/s);
       expect(tokensClean).toMatch(/&:has\([^)]*meta\[name="color-scheme"\]\[content="dark"\]\)\s*\{/);
       expect(tokensClean).toMatch(/&\[data-resolved-theme="dark"\][^{]*\{/);
 
@@ -222,6 +242,88 @@ describe('手機淺色主題防禦、首頁插件/標籤、抽屜導航、TabBar
         const matches = content.match(bareDarkSelectorRe) || [];
         expect(matches, `${fileName} 不得出現裸 [data-resolved-theme="dark"] 選擇器`).toEqual([]);
       }
+    });
+
+    it('TC-MLTS-02b: main.scss 已綁定 html 根底色且清零 5 組舊黑底基礎塊與 4 組黑底按鈕，app.tsx Magic Link 過渡頁不含硬寫 #0d1117', () => {
+      const mainScssClean = stripScssComments(
+        fs.readFileSync(path.join(STYLES_DIR, 'main.scss'), 'utf-8')
+      );
+
+      const extractBalancedBlock = (src: string, startIdx: number): string => {
+        const openIdx = src.indexOf('{', startIdx);
+        if (openIdx === -1) return '';
+        let depth = 0;
+        for (let i = openIdx; i < src.length; i++) {
+          if (src[i] === '{') depth++;
+          else if (src[i] === '}') {
+            depth--;
+            if (depth === 0) return src.slice(startIdx, i + 1);
+          }
+        }
+        return src.slice(startIdx, openIdx + 400);
+      };
+
+      // 1. html 根底色綁定 --gm-surface-shell
+      expect(mainScssClean).toMatch(/html\s*\{\s*background-color:\s*var\(--gm-surface-shell\b/);
+
+      // 2. 5 組無 dark 條件預設黑底舊基礎塊已收斂至 --gm-* 雙主題語意變數
+      const expectBlockUsesGmAndNoLegacyDark = (marker: string, sliceLen = 360) => {
+        const idx = mainScssClean.indexOf(marker);
+        expect(idx, `main.scss 應存在區塊 ${marker}`).toBeGreaterThan(-1);
+        const block = mainScssClean.slice(idx, idx + sliceLen);
+        expect(block, `${marker} 應綁定 --gm-* 語意變數`).toMatch(/var\(--gm-/);
+        expect(
+          block,
+          `${marker} 不得預設硬寫深色黑底色碼`
+        ).not.toMatch(/#(?:18181b|141416|1c1c1f|09090b|27272a|202023)\b|rgba\(\s*30\s*,\s*30\s*,\s*32/i);
+      };
+
+      expectBlockUsesGmAndNoLegacyDark('.nraft-settings-layout {');
+      expectBlockUsesGmAndNoLegacyDark('.nraft-settings-sidebar {');
+      expectBlockUsesGmAndNoLegacyDark('.nraft-settings-main {');
+      expectBlockUsesGmAndNoLegacyDark('.nui-auth-page {');
+      expectBlockUsesGmAndNoLegacyDark('.nui-new-task-popover {\n  position: relative;');
+      expectBlockUsesGmAndNoLegacyDark('.nui-task-context-menu {');
+      expectBlockUsesGmAndNoLegacyDark('.nui-callout-picker-popover {');
+
+      // 3. 4 組曾實測黑底按鈕（share pill / calendar add circle / editor round --add / cal-quick-action-pill）均不得預設寫死黑底
+      const sharePillHeads = Array.from(mainScssClean.matchAll(/\.nui-header-share-pill-btn\s*\{/g));
+      expect(sharePillHeads.length).toBeGreaterThanOrEqual(4);
+      for (const m of sharePillHeads) {
+        const block = extractBalancedBlock(mainScssClean, m.index!);
+        expect(block).toMatch(/var\(--gm-primary/);
+        expect(block).not.toMatch(/#(?:18181b|27272a)\b/i);
+      }
+
+      const calAddHeads = Array.from(mainScssClean.matchAll(/\.nui-calendar-add-circle-btn\s*\{/g));
+      expect(calAddHeads.length).toBeGreaterThanOrEqual(2);
+      for (const m of calAddHeads) {
+        const block = extractBalancedBlock(mainScssClean, m.index!);
+        expect(block).toMatch(/var\(--gm-primary-container/);
+        expect(block).not.toMatch(/#(?:18181b|27272a)\b/i);
+      }
+
+      const calQuickPillHeads = Array.from(mainScssClean.matchAll(/\.cal-quick-action-pill\s*\{/g));
+      expect(calQuickPillHeads.length).toBeGreaterThanOrEqual(2);
+      for (const m of calQuickPillHeads) {
+        const block = extractBalancedBlock(mainScssClean, m.index!);
+        expect(block).toMatch(/var\(--gm-surface-elevated/);
+        expect(block).not.toMatch(/#(?:18181b|27272a|3f3f46)\b/i);
+      }
+
+      const editorRoundAddIdx = mainScssClean.indexOf('&--add {');
+      expect(editorRoundAddIdx).toBeGreaterThan(-1);
+      const editorRoundAddBlock = extractBalancedBlock(mainScssClean, editorRoundAddIdx);
+      expect(editorRoundAddBlock).toMatch(/var\(--gm-primary-container/);
+      expect(editorRoundAddBlock).not.toMatch(/#(?:18181b|27272a)\b/i);
+
+      // 4. app.tsx Magic Link 過渡畫面移除硬寫 #0d1117，改綁雙主題外殼色
+      const appTsx = fs.readFileSync(path.resolve(__dirname, '../../src/app.tsx'), 'utf-8');
+      expect(appTsx).not.toMatch(/#0d1117/i);
+      const magicIdx = appTsx.indexOf('正在驗證 Magic Link 邀請函');
+      expect(magicIdx).toBeGreaterThan(-1);
+      const magicSlice = appTsx.slice(Math.max(0, magicIdx - 600), magicIdx + 250);
+      expect(magicSlice).toContain('var(--gm-surface-shell');
     });
   });
 

@@ -1,24 +1,37 @@
 import { h } from 'preact';
 import { useState, useEffect, useRef } from 'preact/hooks';
-import { AIModelOption, AIProviderType, PluginEntitlementStatus, WorkspaceItem } from '../../types';
+import { AIModelOption, AIProviderType, Document, PluginEntitlementStatus, WorkspaceItem } from '../../types';
 import {
   workspaceMeta,
+  currentDoc,
   sharedDocsCache,
   knownSubDocIds,
+  bumpDocContentMutationSeq,
   registerKnownSubDocIdsFromDocs,
   resetWorkspaceDocCaches,
   WORKSPACE_SYNC_CHANNEL_NAME,
   WORKSPACE_TAB_INSTANCE_ID,
 } from '../../state/docs';
 import { getActiveTopLevelDocs } from '../../utils/docFilter';
-import { currentUser, currentWorkspaceId, setAuthSession, clearAuthSession, token } from '../../state/auth';
+import {
+  OPENROUTER_FREE_ROUTER_ID,
+  filterAndSortSelectableAIModels,
+  formatModelContextLength,
+  isOpenRouterFreeModel,
+  isUnsupportedChatModel,
+} from '../../utils/aiModels';
+import { collectWorkspaceTags, normalizeInlineTag } from '../../utils/inlineTags';
+import { currentUser, currentWorkspaceId, setAuthSession, clearAuthSession, token, getAuthToken } from '../../state/auth';
 import { LocalDocStore } from '../../services/idb';
 import {
   activeFolderId,
   activeTag,
+  activeView,
+  mobileExplorerView,
   toastMessage,
   customWorkspaceTags,
   addWorkspaceTag,
+  removeWorkspaceTag,
   appTheme,
   appAccentColor,
   appIcon,
@@ -478,6 +491,265 @@ export function WorkspaceSettings({ onClose, onSaveAiSettings, onSwitchWorkspace
 
   // 標籤管理相關
   const [newTagInput, setNewTagInput] = useState('');
+  const [pendingDeleteTag, setPendingDeleteTag] = useState<string | null>(null);
+  const [deletingTag, setDeletingTag] = useState<string | null>(null);
+
+  useEffect(() => {
+    setPendingDeleteTag(null);
+  }, [activeWorkspaceId, activeMenu]);
+
+  const currentUserEmailLower = (currentUser.value?.email || '').trim().toLowerCase();
+  const matchedMemberRole =
+    !currentWsItem && matchedMeta && currentUserEmailLower
+      ? matchedMeta.ownerEmail &&
+        matchedMeta.ownerEmail.trim().toLowerCase() === currentUserEmailLower
+        ? 'owner'
+        : matchedMeta.members?.find(
+            (m) => (m?.email || '').trim().toLowerCase() === currentUserEmailLower
+          )?.role
+      : undefined;
+  const isWorkspaceViewer =
+    currentWsItem?.role === 'viewer' || matchedMemberRole === 'viewer';
+  const activeWorkspaceDocs = matchedMeta?.docMeta
+    ? Object.values(matchedMeta.docMeta).filter((d) => d && (!d.deletedAt || d.deletedAt === 0))
+    : [];
+  const workspaceTagEntries = collectWorkspaceTags(customWorkspaceTags.value, activeWorkspaceDocs);
+  const customTagSet = new Set(
+    customWorkspaceTags.value
+      .map((raw) => normalizeInlineTag(raw))
+      .filter(Boolean)
+  );
+
+  const deriveDocExcerptFromBlocks = (blocks?: Document['blocks']): string => {
+    if (!Array.isArray(blocks)) return '';
+    for (const blk of blocks) {
+      if (!blk) continue;
+      const candidate =
+        blk.type === 'link'
+          ? (blk.meta?.linkTitle || blk.meta?.url || blk.content || '').trim()
+          : (blk.content || '').trim();
+      if (candidate) {
+        const chars = Array.from(candidate);
+        return chars.length > 60 ? `${chars.slice(0, 60).join('')}...` : candidate;
+      }
+    }
+    return '';
+  };
+
+  const handleAddWorkspaceTag = () => {
+    const clean = normalizeInlineTag(newTagInput);
+    if (!clean) return;
+    const existing = workspaceTagEntries.find(
+      (item) => item.tag.toLowerCase() === clean.toLowerCase()
+    );
+    if (existing) {
+      // 嚴禁將既有文章內文 #標籤反向寫入 customWorkspaceTags
+      setNewTagInput('');
+      toastMessage.value = { text: `標籤「#${existing.tag}」已存在` };
+      return;
+    }
+    addWorkspaceTag(clean);
+    setNewTagInput('');
+    playUISound('click');
+    toastMessage.value = { text: `已新增標籤「#${clean}」` };
+  };
+
+  const handleNavigateToTag = (tag: string) => {
+    const clean = normalizeInlineTag(tag);
+    if (!clean) return;
+    activeTag.value = clean;
+    activeFolderId.value = `tag:${clean}`;
+    activeView.value = 'explorer';
+    if (isMobile.value) {
+      mobileExplorerView.value = 'folder';
+    }
+    try {
+      localStorage.setItem('nraft_active_folder_id', `tag:${clean}`);
+    } catch {}
+    playUISound('click');
+    onClose();
+  };
+
+  const handleDeleteCustomOnlyTag = (tag: string) => {
+    const clean = normalizeInlineTag(tag);
+    if (!clean) return;
+    removeWorkspaceTag(clean);
+    if (
+      (activeTag.value && normalizeInlineTag(activeTag.value) === clean) ||
+      activeFolderId.value === `tag:${clean}` ||
+      activeFolderId.value === `tag:${tag}`
+    ) {
+      activeTag.value = null;
+      activeFolderId.value = 'all';
+      try {
+        localStorage.setItem('nraft_active_folder_id', 'all');
+      } catch {}
+    }
+    if (pendingDeleteTag === tag) {
+      setPendingDeleteTag(null);
+    }
+    playUISound('click');
+    toastMessage.value = { text: `已刪除標籤「#${clean}」` };
+  };
+
+  const handleConfirmDeleteWorkspaceTag = async (tag: string) => {
+    const cleanTag = normalizeInlineTag(tag);
+    if (!cleanTag || deletingTag) return;
+    const targetWsId = activeWorkspaceId;
+    setDeletingTag(tag);
+    try {
+      const result = await ApiService.deleteWorkspaceTag(targetWsId, cleanTag);
+      const rawUpdatedDocs = Array.isArray(result?.updatedDocs) ? result.updatedDocs : [];
+      const normalizedUpdatedDocs: Document[] = rawUpdatedDocs
+        .filter((d): d is Document => Boolean(d && d.id))
+        .map((d) => ({
+          ...d,
+          tags: Array.isArray(d.tags)
+            ? d.tags.map((t) => normalizeInlineTag(t)).filter(Boolean)
+            : [],
+        }));
+      const updatedDocIds = Array.isArray(result?.updatedDocIds)
+        ? result.updatedDocIds.filter((id): id is string => typeof id === 'string' && Boolean(id))
+        : normalizedUpdatedDocs.map((d) => d.id);
+
+      const affectedDocIdSet = new Set<string>(updatedDocIds);
+      for (const updatedDoc of normalizedUpdatedDocs) {
+        affectedDocIdSet.add(updatedDoc.id);
+      }
+      for (const docId of affectedDocIdSet) {
+        bumpDocContentMutationSeq(docId);
+      }
+
+      const latestActiveWsId =
+        currentWorkspaceId.value && currentWorkspaceId.value !== 'default'
+          ? currentWorkspaceId.value
+          : workspaceMeta.value?.workspaceId || currentWorkspaceId.value || 'default';
+
+      if (latestActiveWsId === targetWsId) {
+        const updatedDocMap = new Map<string, Document>();
+        for (const updatedDoc of normalizedUpdatedDocs) {
+          updatedDocMap.set(updatedDoc.id, updatedDoc);
+        }
+
+        if (normalizedUpdatedDocs.length > 0) {
+          if (typeof LocalDocStore?.putBatch === 'function') {
+            LocalDocStore.putBatch(normalizedUpdatedDocs).catch(() => {});
+          }
+          const nextCache: Record<string, Document> = { ...sharedDocsCache.value };
+          for (const updatedDoc of normalizedUpdatedDocs) {
+            nextCache[updatedDoc.id] = { ...updatedDoc };
+          }
+          sharedDocsCache.value = nextCache;
+
+          if (currentDoc.value && updatedDocMap.has(currentDoc.value.id)) {
+            const updatedCurrent = updatedDocMap.get(currentDoc.value.id)!;
+            currentDoc.value = { ...updatedCurrent };
+          }
+        }
+
+        const latestMeta = workspaceMeta.value;
+        if (latestMeta && latestMeta.workspaceId === targetWsId && latestMeta.docMeta) {
+          const nextDocMeta = { ...latestMeta.docMeta };
+          let metaChanged = false;
+
+          for (const updatedDoc of normalizedUpdatedDocs) {
+            const prevEntry = nextDocMeta[updatedDoc.id];
+            if (!prevEntry) continue;
+            const nextExcerpt =
+              typeof (updatedDoc as any).excerpt === 'string'
+                ? (updatedDoc as any).excerpt
+                : deriveDocExcerptFromBlocks(updatedDoc.blocks);
+            nextDocMeta[updatedDoc.id] = {
+              ...prevEntry,
+              tags: Array.isArray(updatedDoc.tags) ? [...updatedDoc.tags] : [],
+              excerpt: nextExcerpt,
+              updatedAt:
+                typeof updatedDoc.updatedAt === 'number' ? updatedDoc.updatedAt : prevEntry.updatedAt,
+              revision:
+                typeof updatedDoc.revision === 'number' ? updatedDoc.revision : prevEntry.revision,
+            };
+            metaChanged = true;
+          }
+
+          for (const docId of updatedDocIds) {
+            if (updatedDocMap.has(docId)) continue;
+            const prevEntry = nextDocMeta[docId];
+            if (!prevEntry) continue;
+            nextDocMeta[docId] = {
+              ...prevEntry,
+              tags: (prevEntry.tags || []).filter((t) => normalizeInlineTag(t) !== cleanTag),
+            };
+            metaChanged = true;
+          }
+
+          if (affectedDocIdSet.size === 0) {
+            for (const [docId, entry] of Object.entries(nextDocMeta)) {
+              if (!entry || (entry.deletedAt && entry.deletedAt > 0) || !Array.isArray(entry.tags)) {
+                continue;
+              }
+              if (entry.tags.some((t) => normalizeInlineTag(t) === cleanTag)) {
+                nextDocMeta[docId] = {
+                  ...entry,
+                  tags: entry.tags.filter((t) => normalizeInlineTag(t) !== cleanTag),
+                };
+                metaChanged = true;
+              }
+            }
+          }
+
+          if (metaChanged) {
+            workspaceMeta.value = {
+              ...latestMeta,
+              docMeta: nextDocMeta,
+            };
+          }
+        }
+
+        removeWorkspaceTag(cleanTag);
+
+        if (
+          (activeTag.value && normalizeInlineTag(activeTag.value) === cleanTag) ||
+          activeFolderId.value === `tag:${cleanTag}` ||
+          activeFolderId.value === `tag:${tag}`
+        ) {
+          activeTag.value = null;
+          activeFolderId.value = 'all';
+          try {
+            localStorage.setItem('nraft_active_folder_id', 'all');
+          } catch {}
+        }
+      }
+
+      try {
+        if (typeof BroadcastChannel !== 'undefined') {
+          const channel = new BroadcastChannel(WORKSPACE_SYNC_CHANNEL_NAME);
+          channel.postMessage({
+            type: 'WORKSPACE_TAG_DELETED',
+            wsId: targetWsId,
+            tag: cleanTag,
+            updatedDocIds,
+            senderId: WORKSPACE_TAB_INSTANCE_ID,
+            timestamp: Date.now(),
+          });
+          channel.close();
+        }
+      } catch {}
+
+      setPendingDeleteTag(null);
+      playUISound('complete');
+      const removedCount =
+        typeof result?.removedCount === 'number' ? result.removedCount : updatedDocIds.length;
+      toastMessage.value = {
+        text: `已刪除標籤「#${cleanTag}」，已從 ${removedCount} 篇文件中移除`,
+      };
+    } catch (err: any) {
+      toastMessage.value = {
+        text: `刪除標籤「#${cleanTag}」失敗：${err?.message || '請稍後再試'}`,
+      };
+    } finally {
+      setDeletingTag(null);
+    }
+  };
 
   // 設定左側欄寬度可拖曳伸縮 (桌面端恢復)
   const [settingsSidebarWidth, setSettingsSidebarWidth] = useState<number>(() => {
@@ -679,19 +951,31 @@ export function WorkspaceSettings({ onClose, onSaveAiSettings, onSwitchWorkspace
         baseUrl: targetUrl,
         apiKey: targetKey || undefined,
       });
-      aiAvailableModels.value = res.models || [];
+      const rawModels = res.models || [];
+      aiAvailableModels.value = rawModels;
       if (res.baseUrl && !aiBaseUrl.trim()) {
         setAiBaseUrl(res.baseUrl);
       }
-      if ((res.models || []).length > 0 && !aiModel.trim()) {
+      const selectableModels = filterAndSortSelectableAIModels(rawModels, {
+        provider: targetProvider,
+      });
+      if (
+        selectableModels.length > 0 &&
+        (!aiModel.trim() || (targetProvider === 'openrouter' && isUnsupportedChatModel(aiModel)))
+      ) {
         const preferredIds =
           targetProvider === 'openrouter'
-            ? ['google/gemini-2.5-flash', 'openai/gpt-4o-mini', 'anthropic/claude-3.5-sonnet']
+            ? [
+                'google/gemini-2.5-flash',
+                'openai/gpt-4o-mini',
+                'anthropic/claude-3.5-sonnet',
+                OPENROUTER_FREE_ROUTER_ID,
+              ]
             : [];
         const preferred = preferredIds
-          .map((pid) => (res.models || []).find((m) => m.id === pid))
+          .map((pid) => selectableModels.find((m) => m.id === pid))
           .find(Boolean);
-        const firstId = preferred?.id || res.models[0].id;
+        const firstId = preferred?.id || selectableModels[0].id;
         setAiModel(firstId);
         syncAiConfigLive({ aiModel: firstId });
       }
@@ -810,7 +1094,7 @@ export function WorkspaceSettings({ onClose, onSaveAiSettings, onSwitchWorkspace
       await LocalDocStore.clearAll();
       resetWorkspaceDocCaches();
       const wsId = currentWorkspaceId.value || workspaceMeta.value?.workspaceId || '';
-      if (token.value && wsId) {
+      if (getAuthToken() && wsId) {
         const latestMeta = await ApiService.getMeta(wsId);
         if (latestMeta && typeof latestMeta === 'object' && latestMeta.docMeta) {
           const mergedDocMeta: Record<string, any> = { ...latestMeta.docMeta };
@@ -1021,6 +1305,7 @@ export function WorkspaceSettings({ onClose, onSaveAiSettings, onSwitchWorkspace
           <div class="nraft-settings-group">
             <div class="nraft-settings-group__title">工作區設定</div>
             <button
+              type="button"
               class={`nraft-settings-nav-item ${activeMenu === 'publish' ? 'nraft-settings-nav-item--active' : ''}`}
               onClick={() => handleSelectMenu('publish')}
             >
@@ -1033,6 +1318,7 @@ export function WorkspaceSettings({ onClose, onSaveAiSettings, onSwitchWorkspace
             </button>
 
             <button
+              type="button"
               class={`nraft-settings-nav-item ${activeMenu === 'analytics' ? 'nraft-settings-nav-item--active' : ''}`}
               onClick={() => handleSelectMenu('analytics')}
             >
@@ -1044,6 +1330,7 @@ export function WorkspaceSettings({ onClose, onSaveAiSettings, onSwitchWorkspace
             </button>
 
             <button
+              type="button"
               class={`nraft-settings-nav-item ${activeMenu === 'local_folders' ? 'nraft-settings-nav-item--active' : ''}`}
               onClick={() => handleSelectMenu('local_folders')}
             >
@@ -1054,6 +1341,7 @@ export function WorkspaceSettings({ onClose, onSaveAiSettings, onSwitchWorkspace
             </button>
 
             <button
+              type="button"
               class={`nraft-settings-nav-item ${activeMenu === 'tags' ? 'nraft-settings-nav-item--active' : ''}`}
               onClick={() => handleSelectMenu('tags')}
             >
@@ -1067,6 +1355,7 @@ export function WorkspaceSettings({ onClose, onSaveAiSettings, onSwitchWorkspace
             </button>
 
             <button
+              type="button"
               class={`nraft-settings-nav-item ${activeMenu === 'workspace' ? 'nraft-settings-nav-item--active' : ''}`}
               onClick={() => handleSelectMenu('workspace')}
             >
@@ -1082,6 +1371,7 @@ export function WorkspaceSettings({ onClose, onSaveAiSettings, onSwitchWorkspace
           <div class="nraft-settings-group">
             <div class="nraft-settings-group__title">一般設定</div>
             <button
+              type="button"
               class={`nraft-settings-nav-item ${activeMenu === 'appearance' ? 'nraft-settings-nav-item--active' : ''}`}
               onClick={() => handleSelectMenu('appearance')}
             >
@@ -1096,6 +1386,7 @@ export function WorkspaceSettings({ onClose, onSaveAiSettings, onSwitchWorkspace
             </button>
 
             <button
+              type="button"
               class={`nraft-settings-nav-item ${activeMenu === 'language' ? 'nraft-settings-nav-item--active' : ''}`}
               onClick={() => handleSelectMenu('language')}
             >
@@ -1108,6 +1399,7 @@ export function WorkspaceSettings({ onClose, onSaveAiSettings, onSwitchWorkspace
             </button>
 
             <button
+              type="button"
               class={`nraft-settings-nav-item ${activeMenu === 'advanced' ? 'nraft-settings-nav-item--active' : ''}`}
               onClick={() => handleSelectMenu('advanced')}
             >
@@ -1130,6 +1422,7 @@ export function WorkspaceSettings({ onClose, onSaveAiSettings, onSwitchWorkspace
           <div class="nraft-settings-group">
             <div class="nraft-settings-group__title">你的帳戶</div>
             <button
+              type="button"
               class={`nraft-settings-nav-item ${activeMenu === 'account' ? 'nraft-settings-nav-item--active' : ''}`}
               onClick={() => handleSelectMenu('account')}
             >
@@ -1141,6 +1434,7 @@ export function WorkspaceSettings({ onClose, onSaveAiSettings, onSwitchWorkspace
             </button>
 
             <button
+              type="button"
               class={`nraft-settings-nav-item ${activeMenu === 'subscription' ? 'nraft-settings-nav-item--active' : ''}`}
               onClick={() => handleSelectMenu('subscription')}
             >
@@ -1151,6 +1445,7 @@ export function WorkspaceSettings({ onClose, onSaveAiSettings, onSwitchWorkspace
             </button>
 
             <button
+              type="button"
               class={`nraft-settings-nav-item ${activeMenu === 'integrations' ? 'nraft-settings-nav-item--active' : ''}`}
               data-testid="settings-nav-integrations"
               onClick={() => handleSelectMenu('integrations')}
@@ -1164,6 +1459,7 @@ export function WorkspaceSettings({ onClose, onSaveAiSettings, onSwitchWorkspace
             </button>
 
             <button
+              type="button"
               class={`nraft-settings-nav-item ${activeMenu === 'ai' ? 'nraft-settings-nav-item--active' : ''}`}
               onClick={() => handleSelectMenu('ai')}
             >
@@ -1178,6 +1474,7 @@ export function WorkspaceSettings({ onClose, onSaveAiSettings, onSwitchWorkspace
             </button>
 
             <button
+              type="button"
               class={`nraft-settings-nav-item ${activeMenu === 'notifications' ? 'nraft-settings-nav-item--active' : ''}`}
               onClick={() => handleSelectMenu('notifications')}
             >
@@ -1189,6 +1486,7 @@ export function WorkspaceSettings({ onClose, onSaveAiSettings, onSwitchWorkspace
             </button>
 
             <button
+              type="button"
               class={`nraft-settings-nav-item ${activeMenu === 'diagnostics' ? 'nraft-settings-nav-item--active' : ''}`}
               onClick={() => handleSelectMenu('diagnostics')}
             >
@@ -1310,6 +1608,7 @@ export function WorkspaceSettings({ onClose, onSaveAiSettings, onSwitchWorkspace
                   {isEditingName ? (
                     <input
                       class="nraft-settings-inline-input"
+                      aria-label="工作區名稱"
                       value={wsName}
                       autoFocus
                       onInput={(e) => setWsName((e.target as HTMLInputElement).value)}
@@ -1600,12 +1899,14 @@ export function WorkspaceSettings({ onClose, onSaveAiSettings, onSwitchWorkspace
                     return (
                       <button
                         key={col.value}
+                        type="button"
                         class={`nraft-accent-dot ${isSelected ? 'nraft-accent-dot--selected' : ''}`}
                         data-accent-hex={col.value}
                         data-accent-hue={col.hue}
                         style={{ backgroundColor: col.value }}
                         onClick={() => handleAccentChange(col.value, col.name)}
                         title={col.name}
+                        aria-label={`選擇強調色：${col.name}`}
                       >
                         {isSelected && <span class="nraft-accent-dot__inner" />}
                       </button>
@@ -1652,6 +1953,7 @@ export function WorkspaceSettings({ onClose, onSaveAiSettings, onSwitchWorkspace
                   <label class="nui-ios-switch">
                     <input
                       type="checkbox"
+                      aria-label="開啟聲音與觸覺效果"
                       checked={soundHapticsEnabled.value}
                       onChange={(e) => {
                         const val = (e.target as HTMLInputElement).checked;
@@ -1670,6 +1972,7 @@ export function WorkspaceSettings({ onClose, onSaveAiSettings, onSwitchWorkspace
                   <label class="nui-ios-switch">
                     <input
                       type="checkbox"
+                      aria-label="開啟 Nraft 時播放音效"
                       checked={soundOnStartup.value}
                       onChange={(e) => {
                         const val = (e.target as HTMLInputElement).checked;
@@ -1734,6 +2037,7 @@ export function WorkspaceSettings({ onClose, onSaveAiSettings, onSwitchWorkspace
                   <div class="nraft-settings-select-wrap">
                     <select
                       class="nraft-settings-select"
+                      aria-label="已完成的任務顯示樣式"
                       value={taskCompletedStyle.value}
                       onChange={(e) => {
                         const val = (e.target as HTMLSelectElement).value as 'strikethrough' | 'hidden';
@@ -1755,6 +2059,7 @@ export function WorkspaceSettings({ onClose, onSaveAiSettings, onSwitchWorkspace
                   <div class="nraft-settings-select-wrap">
                     <select
                       class="nraft-settings-select"
+                      aria-label="日期連結顯示樣式"
                       value={dateLinkStyle.value}
                       onChange={(e) => {
                         const val = (e.target as HTMLSelectElement).value as 'badge' | 'text';
@@ -1796,6 +2101,7 @@ export function WorkspaceSettings({ onClose, onSaveAiSettings, onSwitchWorkspace
                   <div class="nraft-settings-select-wrap">
                     <select
                       class="nraft-settings-select"
+                      aria-label="每週開始於"
                       value={calendarWeekStart.value}
                       onChange={(e) => {
                         const val = (e.target as HTMLSelectElement).value as 'monday' | 'sunday';
@@ -1817,6 +2123,7 @@ export function WorkspaceSettings({ onClose, onSaveAiSettings, onSwitchWorkspace
                   <div class="nraft-settings-select-wrap">
                     <select
                       class="nraft-settings-select"
+                      aria-label="一天開始於"
                       value={calendarDayStart.value}
                       onChange={(e) => {
                         const val = (e.target as HTMLSelectElement).value;
@@ -1852,6 +2159,7 @@ export function WorkspaceSettings({ onClose, onSaveAiSettings, onSwitchWorkspace
                   <label class="nui-ios-switch">
                     <input
                       type="checkbox"
+                      aria-label="在外部位置使用 Quick Entry"
                       checked={quickEntryExternal.value}
                       onChange={(e) => {
                         const val = (e.target as HTMLInputElement).checked;
@@ -1870,66 +2178,139 @@ export function WorkspaceSettings({ onClose, onSaveAiSettings, onSwitchWorkspace
           {/* 4. 標籤管理視圖 (Tags) */}
           {/* ========================================================== */}
           {activeMenu === 'tags' && (
-            <div class="nraft-settings-section-view">
+            <div class="nraft-settings-section-view" data-testid="settings-tags-view">
               <div class="nraft-settings-tag-input-row">
                 <input
                   type="text"
                   placeholder="新增工作區標籤（如：工作、待辦、重要）..."
+                  aria-label="新增工作區標籤"
                   value={newTagInput}
                   class="nraft-settings-inline-input nraft-settings-tag-input"
+                  data-testid="settings-tag-input"
                   onInput={(e) => setNewTagInput((e.target as HTMLInputElement).value)}
                   onKeyDown={(e) => {
-                    if (e.key === 'Enter' && newTagInput.trim()) {
-                      addWorkspaceTag(newTagInput.trim());
-                      setNewTagInput('');
-                      toastMessage.value = { text: `已新增標籤「#${newTagInput.trim()}」` };
+                    if (e.key === 'Enter' && !e.isComposing) {
+                      e.preventDefault();
+                      handleAddWorkspaceTag();
                     }
                   }}
                 />
                 <button
                   type="button"
                   class="nraft-settings-save-btn nraft-settings-tag-add-btn"
-                  onClick={() => {
-                    if (newTagInput.trim()) {
-                      addWorkspaceTag(newTagInput.trim());
-                      setNewTagInput('');
-                      toastMessage.value = { text: `已新增標籤「#${newTagInput.trim()}」` };
-                    }
-                  }}
+                  data-testid="settings-tag-add-btn"
+                  onClick={handleAddWorkspaceTag}
                 >
                   新增
                 </button>
               </div>
 
-              <div class="nraft-settings-list-card">
-                {customWorkspaceTags.value.length === 0 ? (
-                  <div class="nraft-settings-empty-note">
-                    目前尚無自訂標籤，在文章中輸入 <strong>#標籤名</strong> 即可自動建立。
+              <div class="nraft-settings-list-card" data-testid="settings-tags-list">
+                {workspaceTagEntries.length === 0 ? (
+                  <div class="nraft-settings-empty-note" data-testid="settings-tags-empty">
+                    目前尚無標籤，可於上方新增，或在文章中輸入 <strong>#標籤名</strong> 即可自動建立。
                   </div>
                 ) : (
-                  customWorkspaceTags.value.map((t, idx) => (
-                    <div key={t}>
-                      {idx > 0 && <div class="nraft-settings-list-divider" />}
-                      <div class="nraft-settings-list-row">
-                        <div class="nraft-settings-tag-item">
-                          <span class="nraft-settings-tag-hash">#</span>
-                          <span class="nraft-settings-tag-name">{t}</span>
-                        </div>
-                        <button
-                          type="button"
-                          class="nraft-settings-danger-text-btn"
-                          onClick={() => {
-                            const next = customWorkspaceTags.value.filter((tag) => tag !== t);
-                            customWorkspaceTags.value = next;
-                            localStorage.setItem('nraft_workspace_tags', JSON.stringify(next));
-                            toastMessage.value = { text: `已刪除標籤「#${t}」` };
-                          }}
+                  workspaceTagEntries.map(({ tag, count }, idx) => {
+                    const isConfirming = pendingDeleteTag === tag && count > 0;
+                    const isDeletingThis = deletingTag === tag;
+                    const tagSource =
+                      count > 0 ? (customTagSet.has(tag) ? 'both' : 'doc') : 'custom';
+                    return (
+                      <div key={tag}>
+                        {idx > 0 && <div class="nraft-settings-list-divider" />}
+                        <div
+                          class="nraft-settings-list-row nraft-settings-tag-row"
+                          data-testid="settings-tag-row"
+                          data-tag={tag}
+                          data-tag-count={count}
+                          data-tag-source={tagSource}
                         >
-                          刪除
-                        </button>
+                          <button
+                            type="button"
+                            class="nraft-settings-tag-trigger"
+                            data-testid="settings-tag-trigger"
+                            data-tag={tag}
+                            title={`檢視所有套用 #${tag} 標籤的文件`}
+                            onClick={() => handleNavigateToTag(tag)}
+                          >
+                            <span class="nraft-settings-tag-item">
+                              <span class="nraft-settings-tag-hash">#</span>
+                              <span class="nraft-settings-tag-name">{tag}</span>
+                            </span>
+                            <span
+                              class={`nraft-settings-tag-count ${count > 0 ? 'nraft-settings-tag-count--used' : ''}`}
+                              data-testid="settings-tag-count"
+                            >
+                              {count > 0 ? `${count} 篇文件` : '自訂'}
+                            </span>
+                          </button>
+
+                          {isConfirming ? (
+                            <div
+                              class="nraft-settings-tag-confirm-row"
+                              data-testid="settings-tag-delete-confirm"
+                              data-tag={tag}
+                              role="alertdialog"
+                              aria-label={`確認刪除標籤 #${tag}`}
+                            >
+                              <span class="nraft-settings-tag-confirm-hint">
+                                將從 {count} 篇文件中移除 #{tag}
+                              </span>
+                              <div class="nraft-settings-tag-actions">
+                                <button
+                                  type="button"
+                                  class="nraft-settings-danger-btn nraft-settings-tag-confirm-btn"
+                                  data-testid="settings-tag-confirm-delete-btn"
+                                  disabled={isDeletingThis}
+                                  onClick={() => {
+                                    void handleConfirmDeleteWorkspaceTag(tag);
+                                  }}
+                                >
+                                  {isDeletingThis ? '刪除中...' : '確認刪除'}
+                                </button>
+                                <button
+                                  type="button"
+                                  class="nraft-settings-secondary-btn nraft-settings-tag-cancel-btn"
+                                  data-testid="settings-tag-cancel-delete-btn"
+                                  disabled={isDeletingThis}
+                                  onClick={() => setPendingDeleteTag(null)}
+                                >
+                                  取消
+                                </button>
+                              </div>
+                            </div>
+                          ) : (
+                            <div class="nraft-settings-tag-actions">
+                              <button
+                                type="button"
+                                class="nraft-settings-danger-text-btn"
+                                data-testid="settings-tag-delete-btn"
+                                data-tag={tag}
+                                disabled={(count > 0 && isWorkspaceViewer) || Boolean(deletingTag)}
+                                title={
+                                  count > 0 && isWorkspaceViewer
+                                    ? '唯讀成員無法刪除文章中的標籤'
+                                    : count > 0
+                                      ? `從工作區所有文件中移除 #${tag}`
+                                      : `刪除自訂標籤 #${tag}`
+                                }
+                                onClick={() => {
+                                  if (count === 0) {
+                                    handleDeleteCustomOnlyTag(tag);
+                                  } else if (!isWorkspaceViewer) {
+                                    setPendingDeleteTag(tag);
+                                  }
+                                }}
+                              >
+                                刪除
+                              </button>
+                            </div>
+                          )}
+                        </div>
                       </div>
-                    </div>
-                  ))
+                    );
+                  })
                 )}
               </div>
             </div>
@@ -2036,12 +2417,18 @@ export function WorkspaceSettings({ onClose, onSaveAiSettings, onSwitchWorkspace
           {/* 9. 助理 (AI BYOK / OpenRouter & 模型配置) */}
           {/* ========================================================== */}
           {activeMenu === 'ai' && (() => {
-            const modelsList = aiAvailableModels.value;
+            const modelsList = filterAndSortSelectableAIModels(aiAvailableModels.value, {
+              provider: aiProvider,
+            });
+            const baseFilteredModels =
+              modelFilter === 'free'
+                ? filterAndSortSelectableAIModels(aiAvailableModels.value, {
+                    provider: aiProvider,
+                    freeOnly: true,
+                  })
+                : modelsList;
             const searchKeyword = modelSearch.trim().toLowerCase();
-            const filteredModels = modelsList.filter((m) => {
-              if (modelFilter === 'free' && !m.pricing?.isFree && !m.id.toLowerCase().includes(':free')) {
-                return false;
-              }
+            const filteredModels = baseFilteredModels.filter((m) => {
               if (modelFilter === 'vision' && !m.inputModalities?.includes('image') && !m.modality?.includes('image')) {
                 return false;
               }
@@ -2059,12 +2446,6 @@ export function WorkspaceSettings({ onClose, onSaveAiSettings, onSwitchWorkspace
               );
             });
             const selectedModelInfo: AIModelOption | undefined = modelsList.find((m) => m.id === aiModel.trim());
-            const formatCtx = (tokens?: number) => {
-              if (!tokens) return '';
-              if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(tokens % 1_000_000 === 0 ? 0 : 2)}M`;
-              if (tokens >= 1_000) return `${Math.round(tokens / 1_000)}K`;
-              return String(tokens);
-            };
             const supportsTemp =
               !selectedModelInfo?.supportedParameters?.length ||
               selectedModelInfo.supportedParameters.includes('temperature');
@@ -2258,10 +2639,14 @@ export function WorkspaceSettings({ onClose, onSaveAiSettings, onSwitchWorkspace
                                   <span class="nraft-ai-model-item__id">{m.id}</span>
                                 </div>
                                 <div class="nraft-ai-model-item__meta">
-                                  {m.contextLength ? (
-                                    <span class="nraft-ai-meta-tag">{formatCtx(m.contextLength)}</span>
+                                  {formatModelContextLength(m.contextLength) ? (
+                                    <span class="nraft-ai-meta-tag">
+                                      {formatModelContextLength(m.contextLength)}
+                                    </span>
                                   ) : null}
-                                  {m.pricing?.isFree ? (
+                                  {m.id.trim().toLowerCase() === OPENROUTER_FREE_ROUTER_ID ? (
+                                    <span class="nraft-ai-meta-tag is-free">推薦 · 自動路由</span>
+                                  ) : isOpenRouterFreeModel(m) ? (
                                     <span class="nraft-ai-meta-tag is-free">FREE</span>
                                   ) : m.pricing?.promptPerMillion ? (
                                     <span class="nraft-ai-meta-tag">
@@ -2616,7 +3001,7 @@ export function WorkspaceSettings({ onClose, onSaveAiSettings, onSwitchWorkspace
                 <div class="nraft-settings-list-row">
                   <span class="nraft-settings-list-row__title">桌面即時推播通知</span>
                   <label class="nui-ios-switch">
-                    <input type="checkbox" defaultChecked />
+                    <input type="checkbox" aria-label="桌面即時推播通知" defaultChecked />
                     <span class="nui-ios-slider" />
                   </label>
                 </div>
@@ -2624,7 +3009,7 @@ export function WorkspaceSettings({ onClose, onSaveAiSettings, onSwitchWorkspace
                 <div class="nraft-settings-list-row">
                   <span class="nraft-settings-list-row__title">協作者編輯提醒</span>
                   <label class="nui-ios-switch">
-                    <input type="checkbox" defaultChecked />
+                    <input type="checkbox" aria-label="協作者編輯提醒" defaultChecked />
                     <span class="nui-ios-slider" />
                   </label>
                 </div>
@@ -2638,7 +3023,7 @@ export function WorkspaceSettings({ onClose, onSaveAiSettings, onSwitchWorkspace
                 <div class="nraft-settings-list-row">
                   <span class="nraft-settings-list-row__title">介面顯示語言</span>
                   <div class="nraft-settings-select-wrap">
-                    <select class="nraft-settings-select" defaultValue="zh-TW">
+                    <select class="nraft-settings-select" aria-label="介面顯示語言" defaultValue="zh-TW">
                       <option value="zh-TW">繁體中文 (台灣)</option>
                       <option value="en-US">English (US)</option>
                       <option value="ja-JP">日本語</option>
@@ -2649,7 +3034,7 @@ export function WorkspaceSettings({ onClose, onSaveAiSettings, onSwitchWorkspace
                 <div class="nraft-settings-list-row">
                   <span class="nraft-settings-list-row__title">自動拼字與文法檢查</span>
                   <label class="nui-ios-switch">
-                    <input type="checkbox" defaultChecked />
+                    <input type="checkbox" aria-label="自動拼字與文法檢查" defaultChecked />
                     <span class="nui-ios-slider" />
                   </label>
                 </div>

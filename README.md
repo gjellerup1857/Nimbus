@@ -1,45 +1,52 @@
-# Nraft.do — 輕量無外部資料庫協作知識管理平台
+# Nraft.do — 輕量極速、免外部資料庫的 AI 原生協作知識庫平台
 
-> **Lightweight, database-free collaborative workspace & block-based knowledge base built with Go 1.26 and Preact 10** — POSIX atomic file storage + embedded pure-Go SQLite self-healing index + Cloudflare R2 write-behind backup + D3 knowledge graph/mindmap + unified Kanban tasks/calendar + BYOK AI assistant + standard MCP Server (`/api/v1/mcp`).
+> **Lightweight, database-free collaborative workspace & block-based knowledge base built with Go 1.26 and Preact 10 (13 MB container image)** — POSIX atomic file storage + lock-free `UserCache`/`MetaCache` + embedded pure-Go SQLite FTS5 self-healing index + Cloudflare R2 write-behind backup + D3 knowledge graph/mindmap + unified Kanban tasks/calendar + resilient BYOK/OpenRouter AI assistant + MCP Server (`/api/v1/mcp`), ARD v0.91, `llms.txt` & WebMCP + Lighthouse 5×100.
 >
-> **免維護外部資料庫、單機 256MB RAM 即可 24 小時穩定自託管的現代區塊知識庫與協作工作區**——以零肥大框架的高效能編輯器整合深層子文件、雙向連結圖譜、看板任務、行事曆、一鍵靜態站發布、BYOK AI 與原生 MCP 伺服器。
+> **免維護外部資料庫、單機 256MB RAM（13 MB Docker 映像檔）即可 24 小時穩定自託管的現代區塊知識庫與協作工作區**——結合零鎖快取、SQLite FTS5 全文索引、極致拆包首屏、企業級安全防禦與 Agentic Web（MCP / ARD / `llms.txt` / WebMCP）原生支援。
 
 - **線上體驗 Live Demo**：[https://nraft-docs-rebecca.fly.dev](https://nraft-docs-rebecca.fly.dev)
+- **AI Agent 探索入口**：[`/llms.txt`](https://nraft-docs-rebecca.fly.dev/llms.txt) · [`/.well-known/ard.json`](https://nraft-docs-rebecca.fly.dev/.well-known/ard.json) · [`/.well-known/mcp/server-card.json`](https://nraft-docs-rebecca.fly.dev/.well-known/mcp/server-card.json)
 
 ---
 
 ## 解決什麼問題與產品價值 What Problem It Solves & Value Delivered
 
 - **解決什麼問題（Problem Solved）**：
-  - 傳統雲端知識庫（如 Notion / Craft）高度依賴重型雲端資料庫與肥大富文本編輯器（ProseMirror / Slate），自託管與維運門檻高、離線體驗弱、資料遭平台鎖定。
-  - 常見編輯器在中文 IME 組字輸入、深層 Page-in-Page 巢狀子文件、跨文件任務與行事曆整合，以及對接外部 AI Agent / MCP 生態時容易出現斷層與效能瓶頸。
+  - 傳統雲端知識庫高度依賴重型外部資料庫與肥大富文本框架，自託管成本高、首屏緩慢、資料易遭平台鎖定。
+  - 常見工具在中文 IME 組字、深層 Page-in-Page 子文件、跨文件任務日曆整合、OpenRouter 免費 AI 模型不穩定性，以及與外部 AI Agent（MCP / ARD / `llms.txt`）互通時常出現體驗斷層與資安缺口。
 - **產生什麼價值（Value Delivered）**：
-  - **極低維運成本與完整資料自主權**：採用「POSIX 原子檔案儲存（`os.Rename` + 路徑級讀寫鎖）＋ 無 CGO 嵌入式純 Go SQLite 自癒索引（`modernc.org/sqlite`）＋ Cloudflare R2 Write-Behind 非同步雲端備援」架構，免除 MySQL / PostgreSQL 維運，單機 **256MB RAM** 容器（`< 30MB` 映像）即可長期穩定運行。
-  - **全流程知識協作＋AI 原生整合**：在單一極輕量 Preact 10 + Signals 前端內打通寫作、知識圖譜、心智圖、看板任務、每日筆記行事曆、10+ 內建官方插件、BYOK AI 串流代理、標準 **JSON-RPC 2.0 MCP Server（`/api/v1/mcp`）** 與一鍵靜態站點發布至 Cloudflare Pages/R2。
-  - **企業級安全防禦**：內建 JWT 單帳號工作階段撤銷、SSRF 阻斷、路徑穿越防護、公開分享隱私隔離與前端敏感金鑰偵測。
+  - **極致輕量與零外部資料庫維運**：採「POSIX 原子檔案儲存（`os.Rename` + 0-alloc 分片鎖）＋ 嵌入式純 Go SQLite Schema v3（FTS5 trigram + `sub_doc_refs` + `doc_attachments_idx` + IdleTTL/LRU 連線回收與自癒）＋ Cloudflare R2 Write-Behind 雲端備援」架構，單機 **256MB RAM** 容器（實測映像檔僅 **13 MB**）即可常駐運行。
+  - **實測高吞吐效能與 Lighthouse 全指標滿分**：
+    - **後端實測基準加速**：零鎖 `UserCache`（`atomic.Pointer`）＋ Write-Through `MetaCache` 使 Auth/Workspace Middleware 達 **102.1x** 加速（線上實測熱回應 `~0.6 ms`）；SQLite `sub_doc_refs` 子頁反查 **558.3x**、FTS5 全文索引 **66.4x**、工作區清單 **86.3x**、垃圾桶查詢 **51.7x**。
+    - **前端首屏極致瘦身與 Lighthouse 5×100**：三層動態拆包使未登入首屏入口縮減至 **18.75 kB JS / 18.05 kB CSS**（gzip 合計 **21.68 kB**），搭配條件 Gzip 與 `/assets/*` `immutable` 快取，正式環境實測 **Lighthouse Desktop 5×100**（Performance 100 / Accessibility 100 / Best Practices 100 / SEO 100 / Agentic Browsing 100，FCP/LCP `0.2s`、CLS `0`）。
+  - **企業級安全防禦（已知安全缺陷清零）**：嚴格無 `script-src 'unsafe-inline'` 之 CSP、HSTS / COOP / `nosniff` / `X-Frame-Options: DENY`、Go 1.26 `os.OpenRoot` 防 symlink 逃逸、共用 `internal/netutil` SSRF + DNS Rebinding 防護（零內網 IP Oracle）、Token-Bucket 限流與 `TrustedRealIP`、JWT 單帳號 `TokenVersion` 撤銷、附件前 512B MIME 嗅探、前後端 0 依賴漏洞。
 
 ---
 
 ## 核心功能 Highlights
 
-- **零肥大框架區塊編輯器**：原生 `contentEditable` + Preact Signals 驅動，專為中文 IME 組字提供防抖保護；支援拖曳排序、Page-in-Page 卡片與深層子文件、折疊清單（Toggle）、Callout、程式碼區塊、表格公式、Mermaid 圖表、TeX 公式、簡報模式與 4 頁籤左側大綱／搜尋取代／附件／任務面板。
-- **視覺化關聯探索**：以 D3.js (`d3-force` / `d3-hierarchy`) 打造即時互動式**雙向連結知識圖譜**與**層級心智圖**。
-- **統一任務看板與行事曆**：自動彙整跨文件待辦事項，提供多欄拖曳看板（TasksHub Kanban）與雙欄每日筆記時間軸（Calendar Hub）。
-- **原生 AI 與 MCP 生態整合**：
-  - **BYOK AI 串流助手**：相容 OpenRouter / OpenAI / 本地 Ollama，支援內文摘要、潤飾與問答。
-  - **標準 MCP Server（`/api/v1/mcp`）**：讓外部 AI 編碼代理與桌面客戶端透過 Model Context Protocol 安全讀寫與檢索您的知識庫。
-- **內建插件市場（10+ 官方精選插件）**：涵蓋字數與閱讀時間統計列、專注番茄鐘、Mermaid 架構範本包、OKR / Sprint 範本、Obsidian 雙鏈匯出與 Webhook / MCP 連接器。
-- **一鍵靜態站點發布**：將筆記或資料夾編譯為乾淨獨立的靜態 HTML，支援透過 Cloudflare Pages Direct Upload API 或 R2 零成本部署至全球 CDN。
-- **離線韌性與多端 RWD**：結合 IndexedDB + Service Worker 離線快取、Morandi / Nraft 雙色主題與 6 組強調色、完整行動端體驗。
+- **零肥大框架區塊編輯器**：原生 `contentEditable` + Preact Signals 驅動，專為中文 IME 組字提供防抖保護；支援拖曳排序、行內文字色票與多樣化文字樣式、Page-in-Page 卡片與深層子文件、折疊清單（Toggle）、Callout、程式碼區塊（50KB ReDoS 防護）、表格公式（整表共享快取求值）、Mermaid 圖表、TeX 公式、簡報模式、連結預覽卡片與 4 頁籤大綱／搜尋取代／附件／任務檢查器。
+- **原子化資料夾排序與多視圖同步**：支援側邊欄資料夾上下半區幾何落點拖曳重排，前後端同構嚴格弱序演算法與序列化合併佇列確保跨分頁、檔案總管與行動端順序 100% 一致；支援內文 `#標籤` 全鏈路同步與側邊欄分區垂直拖拉調整。
+- **視覺化關聯探索**：以樹搖優化後的 D3.js (`d3-force` / `d3-hierarchy`) 按需載入即時互動式**雙向連結知識圖譜**與**層級心智圖**。
+- **統一任務看板與行事曆**：自動彙整跨文件待辦事項（SQL 下推篩選），提供多欄拖曳看板（TasksHub Kanban）與雙欄每日筆記時間軸（Calendar Hub）。
+- **AI 原生與 Agentic Web 生態整合**：
+  - **BYOK 與 OpenRouter 免費模型韌性助理**：相容 OpenRouter / Gemini（`x-goog-api-key` Header）/ OpenAI / 本地 Ollama；針對 `openrouter/free` 與 `:free` 模型內建非對話模型淨化、SSE 首包預讀攔截、同模型自癒與跨免費模型智慧備援。
+  - **標準 MCP Server（`/api/v1/mcp`）**：透過 JSON-RPC 2.0 讓外部 AI 編碼代理與桌面客戶端安全檢索與讀寫知識庫。
+  - **完整 Agentic Browsing 支援**：提供合規 [`/llms.txt`](frontend/public/llms.txt)、通過 ARD v0.91 零錯誤驗證的 [`/.well-known/ard.json`](frontend/public/.well-known/ard.json)（同步掛載 `/.well-known/ai-catalog.json` 與 MCP Server Card）、Schema.org JSON-LD 與漸進式 **WebMCP**（`navigator.modelContext`）。
+- **插件架構與沙箱擴充**：內建 10+ 官方精選插件與獨立沙箱 **職涯資產庫（Career Asset Vault）**（獨立 `vault.sqlite` + FTS5 + 零幻覺履歷編譯與 ATS 列印，未啟用首屏 0 KB 載入）。
+- **一鍵靜態站點發布**：將單篇筆記或資料夾編譯為零外連 CDN、純內聯 CSS 的獨立靜態 HTML，支援本機安全公開路由（`os.OpenRoot`）與 Cloudflare R2 全球分發。
+- **多端 RWD 與雙主題**：淺色（`only light` 鎖定防行動瀏覽器強制反黑）／深色雙主題、6 組強調色與五斷點響應式介面，外移 [`theme-init.js`](frontend/public/theme-init.js) 達成零閃爍並相容嚴格 CSP。
 
 ---
 
 ## 技術架構 Architecture
 
-- **前端（`frontend/`）**：Preact 10 + `@preact/signals` + TypeScript 5.7 + Vite 6 + SCSS + D3.js v7 + IndexedDB / Service Worker。
-- **後端（`backend/`）**：Go 1.26 + `chi/v5` + `golang-jwt/jwt/v5` + `modernc.org/sqlite`（純 Go 無 CGO 自癒全文／關聯索引）+ `aws-sdk-go-v2/service/s3`（Cloudflare R2 Write-Behind 佇列同步）。
-- **資料持久化**：多租戶工作區檔案隔離（`data/workspaces/{ws_id}/docs/*.json`、`meta.json`、`graph.json`），無需任何外部資料庫伺服器。
-- **測試防護網**：後端具備 30+ 支涵蓋資安（SSRF / 路徑穿越 / 公開隱私隔離 / 工作階段撤銷）與併發對抗的 Go 測試；前端具備 Vitest 單元與 Tier 1–4 回歸測試。
+- **前端（`frontend/`）**：Preact 10 + `@preact/signals` + TypeScript 5.7 + Vite 6（`manualChunks` + 三層路由懶載入）+ SCSS（`:is()` 精簡與首屏獨立 `auth-shell.scss`）+ D3.js v7 + IndexedDB。
+- **後端（`backend/`）**：Go 1.26（`os.OpenRoot`）+ `chi/v5` + `golang-jwt/jwt/v5` + `modernc.org/sqlite`（純 Go 無 CGO，Schema v3 含 FTS5 trigram 與關聯反查表）+ `aws-sdk-go-v2/service/s3`（Cloudflare R2 Write-Behind 佇列同步）+ `internal/netutil` 共用安全網路庫。
+- **資料持久化**：多租戶工作區檔案隔離（`data/workspaces/{ws_id}/docs/*.json`、`meta.json`、`graph.json`、`index.sqlite`），無需任何外部資料庫伺服器。
+- **自動化測試與基準防護網**：
+  - 後端：9 個測試套件全數通過 `go test -race -count=1 ./...` 與 `go vet ./...`，涵蓋資安對抗（SSRF / Symlink / 路徑穿越 / 限流 / 隱私隔離 / 工作階段撤銷）、併發與前後對照效能 Benchmarks。
+  - 前端：Vitest **148 個測試套件（991 項測試）** 全數通過，涵蓋 Tier 1–4 功能回歸、安全／ReDoS 對抗與效能測試，且 `npm audit` 0 漏洞。
 
 ---
 
@@ -60,38 +67,36 @@ npm install
 npm run dev
 ```
 
-瀏覽器造訪 `http://localhost:5173` 即可註冊工作區體驗區塊編輯、`@` 雙向連結、D3 知識圖譜／心智圖、看板任務、一鍵靜態站發布與 BYOK AI 助手。
+瀏覽器造訪 `http://localhost:5173` 即可註冊工作區體驗區塊編輯、`@` 雙向連結、D3 知識圖譜／心智圖、看板任務、一鍵靜態站發布與 AI 助理。
 
 ---
 
 ## 生產構建與雲端部署 Production & Deployment
 
-### Docker 單容器（前後端合一，映像 `< 30MB`）
+詳細環境變數與平台 Secrets 設定請參閱 [DEPLOYMENT_GUIDE.md](DEPLOYMENT_GUIDE.md)。
+
+### Docker 單容器（前後端合一，映像實測 `13 MB`）
 ```bash
 docker build -t nraft-do .
-docker run -p 8080:8080 -v nraft_data:/app/data nraft-do
+docker run -p 8080:8080 -e JWT_SECRET="$(openssl rand -hex 32)" -v nraft_data:/app/data nraft-do
 ```
 
 ### Fly.io 一鍵部署（256MB RAM + 持久化磁碟）
-專案已內附 `fly.toml`（設定 256MB RAM 與持久化掛載 `/app/data`）：
+專案已內附 [fly.toml](fly.toml)（設定 256MB RAM 與 `/app/data` 持久化掛載）：
 ```bash
-fly deploy
+flyctl deploy --remote-only
 ```
 
-### 手動分別編譯
+### 手動分別編譯與測試
 ```bash
-# 前端靜態產物 -> frontend/dist/
-cd frontend && npm run build
+# 前端建置與全套測試（148 suites / 991 tests）
+cd frontend && npm test && npm run build
 
-# 後端無 CGO 靜態二進位檔 -> backend/nraft-server
-cd backend && CGO_ENABLED=0 go build -ldflags="-w -s" -o nraft-server ./cmd/server/main.go
+# 後端競態測試、靜態檢查與無 CGO 編譯
+cd backend && go test -race -count=1 ./... && go vet ./...
+CGO_ENABLED=0 go build -ldflags="-w -s" -o nraft-server ./cmd/server/main.go
 ./nraft-server
 ```
-
-### Cloudflare Pages 免費靜態發布配置
-1. 登入 [Cloudflare Dashboard](https://dash.cloudflare.com/) 取得 **Account ID** 與具備 `Cloudflare Pages - Edit` 權限的 **API Token**。
-2. 建立 Direct Upload 類型的 Pages 專案並於 Nraft.do「設定」填入憑證。
-3. 點擊頂欄「一鍵發布」即可自動部署至 `https://<your-project>.pages.dev/<slug>.html`。
 
 ---
 

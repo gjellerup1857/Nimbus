@@ -29,6 +29,7 @@ import { knownSubDocIds, sharedDocsCache, applyLocalFolderUpdate } from '../../s
 import { currentWorkspaceId } from '../../state/auth';
 import { ApiService } from '../../services/api';
 import { getActiveTopLevelDocs } from '../../utils/docFilter';
+import { cleanActiveFolders } from '../../utils/folderUtils';
 import { collectWorkspaceTags, normalizeInlineTag } from '../../utils/inlineTags';
 import { playUISound } from '../../utils/soundHaptics';
 import { FolderIcon } from '../Common/FolderIcon';
@@ -554,9 +555,7 @@ export function MobileHomeView({
 
         {foldersExpanded && (
           <div class="nui-mobile-folder-list">
-            {folders
-              .filter((folder) => !folder.deletedAt || folder.deletedAt === 0)
-              .map((folder) => {
+            {cleanActiveFolders(folders).map((folder) => {
                 const count = folderCounts[folder.id] || 0;
                 const isRoot = folder.id === 'folder-root';
                 const isRenaming = !isRoot && editingFolderId.value === folder.id;

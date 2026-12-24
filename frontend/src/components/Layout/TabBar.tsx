@@ -555,6 +555,7 @@ export function TabBar({
               type="button"
               class="nraft-tabbar__logo-btn"
               title="返回主界面 (所有文件)"
+              aria-label="返回主界面 (所有文件)"
               onClick={() => {
                 activePluginId.value = null;
                 activeView.value = 'explorer';
@@ -672,6 +673,7 @@ export function TabBar({
                 ref={searchInputRef}
                 type="text"
                 placeholder={mobileSubViewMeta ? mobileSubViewMeta.label : '開啟'}
+                aria-label={mobileSubViewMeta ? mobileSubViewMeta.label : '搜尋或開啟文件'}
                 value={searchQuery.value}
                 onFocus={() => {
                   if (quickOpenBlurTimerRef.current !== null) {
@@ -975,6 +977,7 @@ export function TabBar({
               type="button"
               class="nui-header-icon-circle-btn nraft-tabbar__icon-btn nui-header-theme-toggle"
               title={`目前為${resolvedIsDark ? '深色' : '淺色'}模式，點擊切換`}
+              aria-label={`目前為${resolvedIsDark ? '深色' : '淺色'}模式，點擊切換主題`}
               data-resolved-theme={resolvedIsDark ? 'dark' : 'light'}
               onClick={handleToggleTheme}
             >
@@ -990,6 +993,7 @@ export function TabBar({
                 type="button"
                 class="nui-header-icon-circle-btn nraft-tabbar__icon-btn nui-header-help-btn"
                 title="說明與支援"
+                aria-label="說明與支援"
                 onClick={() => {
                   toastMessage.value = { text: '歡迎使用 Nraft.do 知識庫！' };
                 }}

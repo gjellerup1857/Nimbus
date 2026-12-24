@@ -66,7 +66,7 @@ func (h *TaskHandler) resolveRequestAccess(r *http.Request, wsID string) (wsRole
 		userEmail = ctxEmail
 	}
 	if userID != "" && wsRole == "" && userEmail == "" {
-		wsRole, userEmail, _ = GetWorkspaceUserRole(h.DataDir, userID, wsID)
+		wsRole, userEmail, _ = getWorkspaceUserRoleCached(h.DataDir, userID, wsID)
 	} else if userID != "" && userEmail == "" {
 		_, userEmail = ResolveUserByID(h.DataDir, userID)
 	}
@@ -75,9 +75,7 @@ func (h *TaskHandler) resolveRequestAccess(r *http.Request, wsID string) (wsRole
 	rUnlock := rLockWorkspace(h.DataDir, wsID)
 	defer rUnlock()
 
-	metaPath := filepath.Join(h.DataDir, "workspaces", wsID, "meta.json")
-	var meta model.WorkspaceMeta
-	_ = storage.ReadJSON(metaPath, &meta)
+	meta, _ := readMetaCopyCached(h.DataDir, wsID)
 	if meta.DocMeta == nil {
 		meta.DocMeta = make(map[string]model.DocSummary)
 	}
@@ -232,12 +230,16 @@ func (h *TaskHandler) ListTasks(w http.ResponseWriter, r *http.Request) {
 
 	idx, err := storage.GetWorkspaceIndex(h.DataDir, wsID)
 	if err != nil {
-		http.Error(w, `{"error":"Failed to open workspace task index"}`, http.StatusInternalServerError)
+		writeErr(w, http.StatusInternalServerError, "Failed to open workspace task index")
 		return
 	}
-	allIndexed, err := idx.QueryTasks()
+	// 下推文件權限白名單與排除已完成條件至 SQLite（counts 僅統計未完成活躍任務，故 excludeDone && len(statusFilter)==0 下推完全等價）
+	allIndexed, err := idx.QueryTasksFiltered(storage.TaskQueryFilter{
+		AllowedDocIDs: allowedDocIDs,
+		ExcludeDone:   excludeDone && len(statusFilter) == 0,
+	})
 	if err != nil {
-		http.Error(w, `{"error":"Failed to query tasks"}`, http.StatusInternalServerError)
+		writeErr(w, http.StatusInternalServerError, "Failed to query tasks")
 		return
 	}
 
@@ -581,27 +583,10 @@ func (h *TaskHandler) PatchTask(w http.ResponseWriter, r *http.Request) {
 		if meta.DocMeta == nil {
 			meta.DocMeta = make(map[string]model.DocSummary)
 		}
-		summary := meta.DocMeta[docID]
-		summary.ID = doc.ID
-		summary.FolderID = doc.FolderID
-		summary.Title = doc.Title
-		summary.OwnerEmail = doc.OwnerEmail
-		summary.UpdatedAt = doc.UpdatedAt
-		summary.Revision = doc.Revision
-		summary.IsTask = doc.IsTask
-		summary.TaskChecked = doc.TaskChecked
-		summary.TaskCanceled = doc.TaskCanceled
-		summary.TaskCategory = doc.TaskCategory
-		summary.TaskSchedule = doc.TaskSchedule
-		summary.TaskDueDate = doc.TaskDueDate
-		summary.TaskReminder = doc.TaskReminder
-		summary.TaskFlag = doc.TaskFlag
-		summary.TaskStatus = doc.TaskStatus
-		summary.TaskScheduledISO = doc.TaskScheduledISO
-		summary.TaskDueISO = doc.TaskDueISO
-		meta.DocMeta[docID] = summary
+		existingExcerpt := meta.DocMeta[docID].Excerpt
+		meta.DocMeta[docID] = docSummaryFromDocument(&doc, existingExcerpt)
 		meta.UpdatedAt = nowMs
-		_ = storage.WriteJSONAtomic(metaPath, meta)
+		_ = writeWorkspaceMetaAtomic(h.DataDir, wsID, meta)
 	}
 
 	ownerEmail := ResolveWorkspaceOwnerEmail(h.DataDir, wsID)
@@ -632,21 +617,13 @@ func (h *TaskHandler) PatchTask(w http.ResponseWriter, r *http.Request) {
 	}
 	if r2Pub := h.effectiveR2Publisher(); r2Pub != nil && ownerEmail != "" {
 		r2Q := h.effectiveR2Queue()
-		dispatchR2Job(r2Q, "doc:"+wsID+":"+docID, func(ctx context.Context) error {
-			err := r2Pub.SyncWorkspaceDoc(ctx, ownerEmail, wsID, docSnap.FolderID, docID, docSnap)
-			logR2SyncErr("SyncWorkspaceDoc", wsID, docID, err)
-			return err
-		})
+		dispatchDocR2Sync(r2Q, r2Pub, ownerEmail, wsID, docSnap)
 		dispatchWorkspaceMetaR2Sync(r2Q, r2Pub, h.DataDir, wsID, ownerEmail)
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]interface{}{
-		"code": 0,
-		"data": map[string]interface{}{
-			"task": updatedTask,
-			"doc":  doc,
-		},
+	writeOK(w, map[string]interface{}{
+		"task": updatedTask,
+		"doc":  doc,
 	})
 }
 
@@ -704,19 +681,19 @@ func (h *TaskHandler) BatchCreateTasks(w http.ResponseWriter, r *http.Request) {
 
 	for _, it := range req.Items {
 		if strings.TrimSpace(it.Title) == "" {
-			http.Error(w, `{"error":"Task title cannot be empty"}`, http.StatusBadRequest)
+			writeErr(w, http.StatusBadRequest, "Task title cannot be empty")
 			return
 		}
 		if s := strings.TrimSpace(it.ScheduledISO); s != "" && !storage.IsValidISODate(s) {
-			http.Error(w, fmt.Sprintf(`{"error":"Invalid scheduledIso: %s"}`, s), http.StatusBadRequest)
+			writeErr(w, http.StatusBadRequest, fmt.Sprintf("Invalid scheduledIso: %s", s))
 			return
 		}
 		if d := strings.TrimSpace(it.DueISO); d != "" && !storage.IsValidISODate(d) {
-			http.Error(w, fmt.Sprintf(`{"error":"Invalid dueIso: %s"}`, d), http.StatusBadRequest)
+			writeErr(w, http.StatusBadRequest, fmt.Sprintf("Invalid dueIso: %s", d))
 			return
 		}
 		if it.ReminderAt < 0 {
-			http.Error(w, `{"error":"Invalid reminderAt"}`, http.StatusBadRequest)
+			writeErr(w, http.StatusBadRequest, "Invalid reminderAt")
 			return
 		}
 	}
@@ -794,32 +771,12 @@ func (h *TaskHandler) BatchCreateTasks(w http.ResponseWriter, r *http.Request) {
 		docPath := filepath.Join(h.DataDir, "workspaces", wsID, "docs", docID+".json")
 		if err := storage.WriteJSONAtomic(docPath, doc); err != nil {
 			unlock()
-			http.Error(w, `{"error":"Failed to create task document"}`, http.StatusInternalServerError)
+			writeErr(w, http.StatusInternalServerError, "Failed to create task document")
 			return
 		}
+		registerDocLocation(h.DataDir, wsID, docID)
 
-		meta.DocMeta[docID] = model.DocSummary{
-			ID:                doc.ID,
-			FolderID:          "",
-			Title:             doc.Title,
-			OwnerEmail:        doc.OwnerEmail,
-			CollaborationMode: doc.CollaborationMode,
-			CreatedAt:         doc.CreatedAt,
-			UpdatedAt:         doc.UpdatedAt,
-			IsPublic:          false,
-			IsTask:            true,
-			TaskChecked:       false,
-			TaskCanceled:      false,
-			TaskCategory:      doc.TaskCategory,
-			TaskSchedule:      doc.TaskSchedule,
-			TaskDueDate:       doc.TaskDueDate,
-			TaskReminder:      doc.TaskReminder,
-			TaskFlag:          doc.TaskFlag,
-			Revision:          doc.Revision,
-			TaskStatus:        doc.TaskStatus,
-			TaskScheduledISO:  doc.TaskScheduledISO,
-			TaskDueISO:        doc.TaskDueISO,
-		}
+		meta.DocMeta[docID] = docSummaryFromDocument(&doc, "")
 		createdDocs = append(createdDocs, doc)
 		createdTasks = append(createdTasks, model.UnifiedTaskItem{
 			TaskKey:      doc.ID + "::" + storage.StandaloneTaskBlockID,
@@ -841,7 +798,7 @@ func (h *TaskHandler) BatchCreateTasks(w http.ResponseWriter, r *http.Request) {
 	}
 
 	meta.UpdatedAt = nowMs
-	_ = storage.WriteJSONAtomic(metaPath, meta)
+	_ = writeWorkspaceMetaAtomic(h.DataDir, wsID, meta)
 	syncDocsBatchToIndex(h.DataDir, wsID, createdDocs, wsOwnerEmail)
 	unlock()
 
@@ -849,22 +806,13 @@ func (h *TaskHandler) BatchCreateTasks(w http.ResponseWriter, r *http.Request) {
 	if r2Pub := h.effectiveR2Publisher(); r2Pub != nil && wsOwnerEmail != "" {
 		r2Q := h.effectiveR2Queue()
 		for _, doc := range createdDocs {
-			docSnap := doc
-			dispatchR2Job(r2Q, "doc:"+wsID+":"+docSnap.ID, func(ctx context.Context) error {
-				err := r2Pub.SyncWorkspaceDoc(ctx, wsOwnerEmail, wsID, "", docSnap.ID, docSnap)
-				logR2SyncErr("SyncWorkspaceDoc", wsID, docSnap.ID, err)
-				return err
-			})
+			dispatchDocR2Sync(r2Q, r2Pub, wsOwnerEmail, wsID, doc)
 		}
 		dispatchWorkspaceMetaR2Sync(r2Q, r2Pub, h.DataDir, wsID, wsOwnerEmail)
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]interface{}{
-		"code": 0,
-		"data": map[string]interface{}{
-			"createdTasks": createdTasks,
-		},
+	writeOK(w, map[string]interface{}{
+		"createdTasks": createdTasks,
 	})
 }
 

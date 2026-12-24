@@ -2470,6 +2470,7 @@ export function TasksHub({
           type="checkbox"
           class="nui-task-master-checkbox"
           data-testid="task-select-all-checkbox"
+          aria-label={allSelected ? '取消全選當前任務列表' : '全選當前任務列表'}
           checked={allSelected}
           ref={(el) => {
             if (el) el.indeterminate = isIndeterminate;
@@ -2744,6 +2745,7 @@ export function TasksHub({
           <label>排程日</label>
           <input
             type="date"
+            aria-label="排程日期"
             data-testid="inline-schedule-date-input"
             value={inlineScheduleEditor.scheduledIso}
             onInput={(e) =>
@@ -2769,6 +2771,7 @@ export function TasksHub({
           <label>截止日</label>
           <input
             type="date"
+            aria-label="截止日期"
             data-testid="inline-due-date-input"
             value={inlineScheduleEditor.dueIso}
             onInput={(e) =>
@@ -2794,6 +2797,7 @@ export function TasksHub({
           <label>提醒時間</label>
           <input
             type="datetime-local"
+            aria-label="提醒時間"
             data-testid="inline-reminder-datetime-input"
             value={inlineScheduleEditor.reminderLocal}
             onInput={(e) =>
@@ -3040,11 +3044,13 @@ export function TasksHub({
             {/* 次級視圖工具列：統一 19x19px 單色線段 SVG icon */}
             <div class="inbox-view-switcher">
               <button
+                type="button"
                 class={`switcher-btn ${inboxSideView === 'list' ? 'switcher-btn--active' : ''}`}
                 onClick={() => setInboxSideView('list')}
                 title="清單檢視"
+                aria-label="清單檢視"
               >
-                <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <line x1="8" y1="6" x2="21" y2="6" />
                   <line x1="8" y1="12" x2="21" y2="12" />
                   <line x1="8" y1="18" x2="21" y2="18" />
@@ -3054,29 +3060,35 @@ export function TasksHub({
                 </svg>
               </button>
               <button
+                type="button"
                 class={`switcher-btn ${inboxSideView === 'todo' ? 'switcher-btn--active' : ''}`}
                 onClick={() => setInboxSideView('todo')}
                 title="待辦檢視"
+                aria-label="待辦檢視"
               >
-                <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <polyline points="20 6 9 17 4 12" />
                 </svg>
               </button>
               <button
+                type="button"
                 class={`switcher-btn ${inboxSideView === 'attachment' ? 'switcher-btn--active' : ''}`}
                 onClick={() => setInboxSideView('attachment')}
                 title="附件檢視"
+                aria-label="附件檢視"
               >
-                <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" />
                 </svg>
               </button>
               <button
+                type="button"
                 class={`switcher-btn ${inboxSideView === 'search' ? 'switcher-btn--active' : ''}`}
                 onClick={() => setInboxSideView(inboxSideView === 'search' ? 'todo' : 'search')}
                 title="搜尋收件匣任務"
+                aria-label="搜尋收件匣任務"
               >
-                <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <circle cx="11" cy="11" r="8" />
                   <line x1="21" y1="21" x2="16.65" y2="16.65" />
                 </svg>
@@ -3088,6 +3100,7 @@ export function TasksHub({
                 <input
                   type="text"
                   placeholder="過濾收件匣任務..."
+                  aria-label="過濾收件匣任務"
                   value={inboxSideSearch}
                   onInput={(e) => setInboxSideSearch((e.target as HTMLInputElement).value)}
                   class="inbox-side-search-input"
@@ -3142,8 +3155,10 @@ export function TasksHub({
             <div class="inbox-sidebar-bottom-bar">
               <div class="bottom-capsule">
                 <button
+                  type="button"
                   class="capsule-btn"
                   title="返回所有文件工作區"
+                  aria-label="返回所有文件工作區"
                   onClick={() => {
                     activeTaskInboxDocId.value = null;
                     setActiveDetailTask(null);
@@ -3653,6 +3668,7 @@ export function TasksHub({
                             class={`todo-input ${b.meta?.checked ? 'checked' : ''}`}
                             value={b.content || ''}
                             placeholder="輸入待辦子步驟..."
+                            aria-label="待辦子步驟內容"
                             onInput={(e) => {
                               const val = (e.target as HTMLInputElement).value;
                               handleTaskBlockUpdate(idx, val);
@@ -3687,6 +3703,7 @@ export function TasksHub({
                               class="paragraph-textarea"
                               value={b.content || ''}
                               placeholder="輸入段落內文或備註..."
+                              aria-label="任務段落內文或備註"
                               rows={Math.max(1, (b.content || '').split('\n').length)}
                               onInput={(e) => {
                                 const val = (e.target as HTMLTextAreaElement).value;
@@ -4232,12 +4249,13 @@ export function TasksHub({
                         type="button"
                         class="nui-task-more-menu-btn"
                         title="更多動作 (右鍵選單)"
+                        aria-label={`「${t.content || '新任務'}」更多動作`}
                         onClick={(e) => {
                           e.stopPropagation();
                           handleTaskContextMenu(e as any, t);
                         }}
                       >
-                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                           <circle cx="12" cy="12" r="1.5" />
                           <circle cx="19" cy="12" r="1.5" />
                           <circle cx="5" cy="12" r="1.5" />
@@ -4247,8 +4265,9 @@ export function TasksHub({
                         type="button"
                         class="nui-task-enter-circle-btn"
                         title="進入任務收件匣"
+                        aria-label={`進入「${t.content || '新任務'}」任務詳情`}
                       >
-                        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                           <line x1="5" y1="12" x2="19" y2="12" />
                           <polyline points="12 5 19 12 12 19" />
                         </svg>
@@ -4310,6 +4329,7 @@ export function TasksHub({
                             type="checkbox"
                             class="nui-task-batch-checkbox"
                             data-testid="task-batch-checkbox"
+                            aria-label={`選取任務「${t.content || '新任務'}」`}
                             checked={isRowSelected}
                             onClick={(e) => {
                               e.stopPropagation();
@@ -4411,6 +4431,7 @@ export function TasksHub({
                             type="checkbox"
                             class="nui-task-batch-checkbox"
                             data-testid="task-batch-checkbox"
+                            aria-label={`選取任務「${t.content || '新任務'}」`}
                             checked={isRowSelected}
                             onClick={(e) => {
                               e.stopPropagation();
@@ -4612,6 +4633,7 @@ export function TasksHub({
                             type="checkbox"
                             class="nui-task-batch-checkbox"
                             data-testid="task-batch-checkbox"
+                            aria-label={`選取任務「${t.content || '新任務'}」`}
                             checked={isRowSelected}
                             onClick={(e) => {
                               e.stopPropagation();
@@ -4660,12 +4682,13 @@ export function TasksHub({
                           type="button"
                           class="nui-task-more-menu-btn"
                           title="更多動作 (右鍵選單)"
+                          aria-label={`「${t.content || '新任務'}」更多動作`}
                           onClick={(e) => {
                             e.stopPropagation();
                             handleTaskContextMenu(e as any, t);
                           }}
                         >
-                          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                             <circle cx="12" cy="12" r="1.5" />
                             <circle cx="19" cy="12" r="1.5" />
                             <circle cx="5" cy="12" r="1.5" />
@@ -4675,8 +4698,9 @@ export function TasksHub({
                           type="button"
                           class="nui-task-enter-circle-btn"
                           title="開啟任務收件匣"
+                          aria-label={`開啟「${t.content || '新任務'}」任務詳情`}
                         >
-                          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                             <line x1="5" y1="12" x2="19" y2="12" />
                             <polyline points="12 5 19 12 12 19" />
                           </svg>

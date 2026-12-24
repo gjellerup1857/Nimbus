@@ -281,8 +281,7 @@
       }
     }
 
-    .nui-card-body,
-    .nui-card-thumbnail {
+    :is(.nui-card-body, .nui-card-thumbnail) {
       --gm-thumb-paper: var(--gm-surface-elevated);
       background: var(--gm-thumb-paper);
       border-radius: var(--gm-radius-md);
@@ -626,14 +625,18 @@
 
 .nui-card-thumbnail {
   .mini-doc-sheet {
-    color: var(--gm-on-surface);
+    color: var(--nraft-doc-text-color, var(--gm-on-surface));
 
     .mini-block-row--heading {
-      color: var(--gm-on-surface);
+      color: var(--nraft-doc-text-color, var(--gm-on-surface));
     }
 
     .mini-text-line {
-      color: var(--gm-on-surface-variant);
+      color: var(--nraft-doc-text-color, var(--gm-on-surface-variant));
+    }
+
+    .mini-block-row--todo.is-checked .mini-text-line {
+      color: var(--gm-on-surface-muted);
     }
 
     .mini-divider-line {
@@ -645,7 +648,7 @@
     .mini-quote-block {
       border-left: 2px solid var(--gm-primary);
       padding-left: 6px;
-      color: var(--gm-on-surface-variant);
+      color: var(--nraft-doc-text-color, var(--gm-on-surface-variant));
     }
 
     // 表格微縮高對比樣式
@@ -1077,10 +1080,7 @@
 }
 
 // 覆蓋 main.scss 舊暗黑模式下帶 !important 的微縮紙片規則
-html[data-resolved-theme="dark"],
-html[data-theme="dark"],
-html.dark-theme,
-body.dark-theme {
+:is(html.dark-theme, body.dark-theme, html[data-resolved-theme="dark"]) {
   .nui-all-docs-page .nui-document-card {
     background: var(--gm-surface-container) !important;
     border-color: var(--gm-panel-ring) !important;
@@ -1095,8 +1095,7 @@ body.dark-theme {
       border-color: var(--gm-primary) !important;
     }
 
-    .nui-card-body,
-    .nui-card-thumbnail {
+    :is(.nui-card-body, .nui-card-thumbnail) {
       background: var(--gm-surface-elevated) !important;
       border-color: var(--gm-outline-variant) !important;
 

@@ -1,7 +1,6 @@
 package handler
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -18,6 +17,8 @@ import (
 	"nraft.do/backend/internal/publish"
 	"nraft.do/backend/internal/storage"
 )
+
+const maxRecentDocsDays = 365
 
 type SyncHandler struct {
 	DataDir     string
@@ -49,10 +50,17 @@ func (h *SyncHandler) effectiveR2Publisher() *publish.R2Publisher {
 // GetRecentDocs 取得最近 N 天有修改的文件資料
 func (h *SyncHandler) GetRecentDocs(w http.ResponseWriter, r *http.Request) {
 	wsID := chi.URLParam(r, "ws")
+	if !isSafeDocID(wsID) {
+		writeErr(w, http.StatusBadRequest, "Invalid workspace ID")
+		return
+	}
 	daysStr := r.URL.Query().Get("days")
 	days := 3
 	if d, err := strconv.Atoi(daysStr); err == nil && d > 0 {
 		days = d
+	}
+	if days > maxRecentDocsDays {
+		days = maxRecentDocsDays
 	}
 
 	threshold := time.Now().AddDate(0, 0, -days).UnixMilli()
@@ -60,20 +68,18 @@ func (h *SyncHandler) GetRecentDocs(w http.ResponseWriter, r *http.Request) {
 	userID := auth.GetUserID(r)
 	var wsRole, userEmail string
 	if userID != "" {
-		wsRole, userEmail, _ = GetWorkspaceUserRole(h.DataDir, userID, wsID)
+		wsRole, userEmail, _ = getWorkspaceUserRoleCached(h.DataDir, userID, wsID)
 	}
 
 	unlock := rLockWorkspace(h.DataDir, wsID)
 	defer unlock()
 
-	metaPath := filepath.Join(h.DataDir, "workspaces", wsID, "meta.json")
-	var meta model.WorkspaceMeta
-	_ = storage.ReadJSON(metaPath, &meta)
+	meta, _ := readMetaCopyCached(h.DataDir, wsID)
 
 	if userID != "" {
 		filtered, allowed := FilterMetaForUser(h.DataDir, wsID, wsRole, userEmail, meta)
 		if !allowed {
-			http.Error(w, `{"error":"Forbidden: 您沒有此工作區的檢視權限"}`, http.StatusForbidden)
+			writeErr(w, http.StatusForbidden, "Forbidden: 您沒有此工作區的檢視權限")
 			return
 		}
 		meta = filtered
@@ -99,13 +105,9 @@ func (h *SyncHandler) GetRecentDocs(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]interface{}{
-		"code": 0,
-		"data": map[string]interface{}{
-			"since": threshold,
-			"docs":  docs,
-		},
+	writeOK(w, map[string]interface{}{
+		"since": threshold,
+		"docs":  docs,
 	})
 }
 
@@ -115,15 +117,9 @@ func (h *SyncHandler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 	userID := auth.GetUserID(r)
 
 	// 若 wsID 為 default 或空，自動映射為使用者擁有的主工作區
-	if wsID == "default" || wsID == "ws-default" || wsID == "" {
-		if userID != "" {
-			if u, _ := ResolveUserByID(h.DataDir, userID); u != nil && len(u.Workspaces) > 0 {
-				wsID = u.Workspaces[0]
-			}
-		}
-	}
+	wsID = resolveWorkspaceAlias(h.DataDir, wsID, userID)
 	if !isSafeDocID(wsID) {
-		http.Error(w, `{"error":"Invalid workspace ID"}`, http.StatusBadRequest)
+		writeErr(w, http.StatusBadRequest, "Invalid workspace ID")
 		return
 	}
 
@@ -142,7 +138,7 @@ func (h *SyncHandler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	bodyBytes, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 4<<20))
 	if err != nil {
-		http.Error(w, `{"error":"Invalid payload"}`, http.StatusBadRequest)
+		writeErr(w, http.StatusBadRequest, "Invalid payload")
 		return
 	}
 	_ = json.Unmarshal(bodyBytes, &payload)
@@ -162,11 +158,13 @@ func (h *SyncHandler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 		meta.DocMeta = make(map[string]model.DocSummary)
 	}
 
+	wsRole := "owner"
 	if userID != "" {
-		wsRole, userEmail, _ := getWorkspaceUserRoleLocked(h.DataDir, userID, wsID, &meta)
+		var userEmail string
+		wsRole, userEmail, _ = getWorkspaceUserRoleLocked(h.DataDir, userID, wsID, &meta)
 		if wsRole != "owner" && wsRole != "editor" {
 			unlock()
-			http.Error(w, `{"error":"Forbidden: 您沒有此工作區的設定權限"}`, http.StatusForbidden)
+			writeErr(w, http.StatusForbidden, "Forbidden: 您沒有此工作區的設定權限")
 			return
 		}
 		if meta.OwnerEmail == "" && userEmail != "" {
@@ -227,12 +225,13 @@ func (h *SyncHandler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	meta.UpdatedAt = time.Now().UnixMilli()
-	_ = storage.WriteJSONAtomic(metaPath, meta)
+	_ = writeWorkspaceMetaAtomic(h.DataDir, wsID, meta)
 
 	ownerEmail := meta.OwnerEmail
 	if isOrphanLocalEmail(ownerEmail) {
 		ownerEmail = ResolveWorkspaceOwnerEmail(h.DataDir, wsID)
 	}
+	sanitizedMeta := sanitizeWorkspaceMetaForRole(meta, wsRole)
 	unlock()
 
 	// 鎖外透過背景 Write-Behind 佇列同步最新工作區元資料至 Cloudflare R2
@@ -240,11 +239,7 @@ func (h *SyncHandler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 		dispatchWorkspaceMetaR2Sync(h.effectiveR2Queue(), r2Pub, h.DataDir, wsID, ownerEmail)
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]interface{}{
-		"code": 0,
-		"data": meta,
-	})
+	writeOK(w, sanitizedMeta)
 }
 
 // ResolveConflictRequest 客戶端離線同步比對請求
@@ -346,51 +341,34 @@ func (h *SyncHandler) SyncDocWithConflictCheck(w http.ResponseWriter, r *http.Re
 		conflictExcerpt := populateDocDerivedFieldsWithPrevBlocks(&conflictDoc, serverDoc.Blocks)
 
 		_ = storage.WriteJSONAtomic(filepath.Join(h.DataDir, "workspaces", wsID, "docs", conflictID+".json"), conflictDoc)
+		registerDocLocation(h.DataDir, wsID, conflictID)
 
 		// 註冊衝突副本至 Meta 與 index.sqlite
 		if hasExistingMeta {
 			if existingMeta.DocMeta == nil {
 				existingMeta.DocMeta = make(map[string]model.DocSummary)
 			}
-			existingMeta.DocMeta[conflictID] = model.DocSummary{
-				ID:         conflictID,
-				FolderID:   conflictDoc.FolderID,
-				Title:      conflictDoc.Title,
-				OwnerEmail: conflictDoc.OwnerEmail,
-				Excerpt:    conflictExcerpt,
-				Tags:       conflictDoc.Tags,
-				UpdatedAt:  now,
-				Revision:   conflictDoc.Revision,
-			}
+			existingMeta.DocMeta[conflictID] = docSummaryFromDocument(&conflictDoc, conflictExcerpt)
 			existingMeta.UpdatedAt = now
-			_ = storage.WriteJSONAtomic(metaPath, existingMeta)
+			_ = writeWorkspaceMetaAtomic(h.DataDir, wsID, existingMeta)
 		}
 		syncDocToIndex(h.DataDir, wsID, conflictDoc, ownerEmail)
 		unlock()
 
 		if hasExistingMeta && r2Pub != nil && ownerEmail != "" {
-			conflictSnap := conflictDoc
-			dispatchR2Job(r2Queue, "doc:"+wsID+":"+conflictID, func(ctx context.Context) error {
-				err := r2Pub.SyncWorkspaceDoc(ctx, ownerEmail, wsID, conflictSnap.FolderID, conflictID, conflictSnap)
-				logR2SyncErr("SyncWorkspaceDoc", wsID, conflictID, err)
-				return err
-			})
+			dispatchDocR2Sync(r2Queue, r2Pub, ownerEmail, wsID, conflictDoc)
 			dispatchWorkspaceMetaR2Sync(r2Queue, r2Pub, h.DataDir, wsID, ownerEmail)
 		}
 
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]interface{}{
-			"code": 0,
-			"data": map[string]interface{}{
-				"conflict":    true,
-				"serverDoc":   serverDoc,
-				"conflictDoc": conflictDoc,
-			},
+		writeOK(w, map[string]interface{}{
+			"conflict":    true,
+			"serverDoc":   serverDoc,
+			"conflictDoc": conflictDoc,
 		})
 		return
 	}
 
-	// 無衝突，正常儲存客戶端版本（既有文檔比照 SaveDoc 繼承敏感權限、Slug、SubDoc 結構、刪除狀態與權威 FolderID）
+	// 無衝突，正常儲存客戶端版本（既有文檔比照 SaveDoc 透過共用 mergeExistingDocFields 繼承敏感權限、Slug、SubDoc 結構、刪除狀態與權威 FolderID）
 	oldServerFolder := ""
 	var oldSubDocIDs []string
 	if hasServerDoc {
@@ -403,52 +381,7 @@ func (h *SyncHandler) SyncDocWithConflictCheck(w http.ResponseWriter, r *http.Re
 		}
 
 		isSingleDocCollab := userID != "" && wsRole != "owner" && wsRole != "editor" && !strings.EqualFold(serverDoc.OwnerEmail, userEmail)
-		if isSingleDocCollab {
-			req.ClientDoc.OwnerEmail = serverDoc.OwnerEmail
-			req.ClientDoc.Collaborators = serverDoc.Collaborators
-			req.ClientDoc.CollaborationMode = serverDoc.CollaborationMode
-			req.ClientDoc.PublicSlug = serverDoc.PublicSlug
-			req.ClientDoc.PublicURL = serverDoc.PublicURL
-			req.ClientDoc.IsPublic = serverDoc.IsPublic
-			req.ClientDoc.IsSubDoc = serverDoc.IsSubDoc
-			req.ClientDoc.ParentDocID = serverDoc.ParentDocID
-			req.ClientDoc.DeletedAt = serverDoc.DeletedAt
-		} else {
-			if strings.TrimSpace(req.ClientDoc.PublicSlug) == "" && serverDoc.PublicSlug != "" {
-				req.ClientDoc.PublicSlug = serverDoc.PublicSlug
-				req.ClientDoc.PublicURL = serverDoc.PublicURL
-				if !req.ClientDoc.IsPublic {
-					req.ClientDoc.IsPublic = serverDoc.IsPublic
-				}
-			} else if !req.ClientDoc.IsPublic && serverDoc.IsPublic {
-				// 既有已公開文件在離線同步時維持公開（取消公開須走明確 Unpublish API）
-				req.ClientDoc.IsPublic = true
-			}
-			if req.ClientDoc.OwnerEmail == "" && serverDoc.OwnerEmail != "" {
-				req.ClientDoc.OwnerEmail = serverDoc.OwnerEmail
-			}
-			if req.ClientDoc.Collaborators == nil && len(serverDoc.Collaborators) > 0 {
-				req.ClientDoc.Collaborators = serverDoc.Collaborators
-			}
-			if req.ClientDoc.CollaborationMode == "" && serverDoc.CollaborationMode != "" {
-				req.ClientDoc.CollaborationMode = serverDoc.CollaborationMode
-			}
-			if !req.ClientDoc.IsSubDoc && serverDoc.IsSubDoc {
-				req.ClientDoc.IsSubDoc = serverDoc.IsSubDoc
-			}
-			if req.ClientDoc.ParentDocID == "" && serverDoc.ParentDocID != "" {
-				req.ClientDoc.ParentDocID = serverDoc.ParentDocID
-			}
-			if req.ClientDoc.DeletedAt == 0 && serverDoc.DeletedAt != 0 {
-				req.ClientDoc.DeletedAt = serverDoc.DeletedAt
-			}
-		}
-		if req.ClientDoc.CreatedAt == 0 && serverDoc.CreatedAt != 0 {
-			req.ClientDoc.CreatedAt = serverDoc.CreatedAt
-		}
-		if req.ClientDoc.Order == 0 && serverDoc.Order != 0 {
-			req.ClientDoc.Order = serverDoc.Order
-		}
+		mergeExistingDocFields(&req.ClientDoc, &serverDoc, isSingleDocCollab)
 	} else {
 		req.ClientDoc.FolderID = normalizeFolderID(req.ClientDoc.FolderID)
 		if req.ClientDoc.FolderID != "" && hasExistingMeta && !isValidActiveFolder(&existingMeta, req.ClientDoc.FolderID) {
@@ -497,6 +430,7 @@ func (h *SyncHandler) SyncDocWithConflictCheck(w http.ResponseWriter, r *http.Re
 		}
 	}
 	_ = storage.WriteJSONAtomic(docPath, req.ClientDoc)
+	registerDocLocation(h.DataDir, wsID, req.ClientDoc.ID)
 	if h.DocHandler != nil {
 		h.DocHandler.SyncMetaAndGraph(wsID, req.ClientDoc, excerpt)
 		_, _, subR2Jobs := h.DocHandler.reconcileSavedDocSubDocsLocked(wsID, req.ClientDoc, hasServerDoc, oldSubDocIDs)
@@ -512,24 +446,16 @@ func (h *SyncHandler) SyncDocWithConflictCheck(w http.ResponseWriter, r *http.Re
 		job()
 	}
 	if r2Pub != nil && ownerEmail != "" {
-		oldFolderCopy := oldServerFolder
-		dispatchR2Job(r2Queue, "doc:"+wsID+":"+savedSnap.ID, func(ctx context.Context) error {
-			syncErr := r2Pub.SyncWorkspaceDoc(ctx, ownerEmail, wsID, savedSnap.FolderID, savedSnap.ID, savedSnap)
-			logR2SyncErr("SyncWorkspaceDoc", wsID, savedSnap.ID, syncErr)
-			if syncErr == nil && hasServerDoc && r2DocFolderSegment(oldFolderCopy) != r2DocFolderSegment(savedSnap.FolderID) {
-				deleteDocOldR2Keys(ctx, r2Pub, ownerEmail, wsID, savedSnap.ID, savedSnap.FolderID, false, oldFolderCopy, "root")
-			}
-			return syncErr
-		})
+		if hasServerDoc && r2DocFolderSegment(oldServerFolder) != r2DocFolderSegment(savedSnap.FolderID) {
+			dispatchDocR2Sync(r2Queue, r2Pub, ownerEmail, wsID, savedSnap, oldServerFolder, "root")
+		} else {
+			dispatchDocR2Sync(r2Queue, r2Pub, ownerEmail, wsID, savedSnap)
+		}
 		dispatchWorkspaceMetaR2Sync(r2Queue, r2Pub, h.DataDir, wsID, ownerEmail)
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]interface{}{
-		"code": 0,
-		"data": map[string]interface{}{
-			"conflict": false,
-			"savedDoc": req.ClientDoc,
-		},
+	writeOK(w, map[string]interface{}{
+		"conflict": false,
+		"savedDoc": req.ClientDoc,
 	})
 }

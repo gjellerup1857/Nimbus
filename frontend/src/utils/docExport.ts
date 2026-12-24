@@ -1867,9 +1867,10 @@ export function buildDocumentSvg(doc: Document): { svg: string; width: number; h
       }
 
       case 'image': {
-        if (/^data:image\/[a-zA-Z0-9.+-]+;base64,/i.test(cmd.src)) {
+        const trimmedSrc = (cmd.src || '').trim();
+        if (trimmedSrc.toLowerCase().startsWith('data:') && isSafeMediaUrl(trimmedSrc)) {
           parts.push(
-            `<image x="${x0}" y="${cmd.y}" width="${cmd.drawWidth}" height="${cmd.drawHeight}" href="${escapeHtml(cmd.src)}" preserveAspectRatio="xMinYMid meet" />`
+            `<image x="${x0}" y="${cmd.y}" width="${cmd.drawWidth}" height="${cmd.drawHeight}" href="${escapeHtml(trimmedSrc)}" preserveAspectRatio="xMinYMid meet" />`
           );
         } else {
           parts.push(

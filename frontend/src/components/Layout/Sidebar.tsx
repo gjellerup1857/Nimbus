@@ -1,5 +1,6 @@
 import { h, Fragment } from 'preact';
-import { useState, useEffect, useRef } from 'preact/hooks';
+import { lazy, Suspense } from 'preact/compat';
+import { useState, useEffect, useMemo, useRef } from 'preact/hooks';
 import { DocSummary, Folder, PluginCatalogItem, WorkspaceItem } from '../../types';
 import {
   activeView,
@@ -40,10 +41,19 @@ import {
   applyLocalDocMove,
   applyLocalDocsReorder,
   applyLocalFolderUpdate,
+  applyLocalFoldersReorder,
+  enqueueFolderReorder,
   normalizeFolderId,
 } from '../../state/docs';
 import { getActiveTopLevelDocs, isVisibleTrashDoc } from '../../utils/docFilter';
-import { collectDescendantFolderIds, getAncestorFolderIds } from '../../utils/folderUtils';
+import { normalizeInlineTag } from '../../utils/inlineTags';
+import {
+  cleanActiveFolders,
+  collectDescendantFolderIds,
+  getAncestorFolderIds,
+  getSortedSiblingFolders,
+  normalizeFolderParentId,
+} from '../../utils/folderUtils';
 import { FolderIcon } from '../Common/FolderIcon';
 import {
   PlusIcon,
@@ -69,7 +79,11 @@ import {
 } from '../Common/LineIcons';
 import { ApiService } from '../../services/api';
 import { LocalDocStore } from '../../services/idb';
-import { WorkspaceMembersModal } from '../Workspace/WorkspaceMembersModal';
+const WorkspaceMembersModal = lazy(() =>
+  import('../Workspace/WorkspaceMembersModal').then((m) => ({
+    default: m.WorkspaceMembersModal,
+  }))
+);
 import { AppBrandIcon, playUISound } from '../../utils/soundHaptics';
 import {
   SidebarResizableSectionKey,
@@ -97,6 +111,60 @@ interface SidebarProps {
   onSwitchWorkspace?: (workspaceId: string) => void;
   onOpenPluginApp?: (pluginId: string, pluginName: string) => void;
   renderBackdrop?: boolean;
+}
+
+/**
+ * 純計算：依同父層排序後的活躍兄弟資料夾與落點位置（before / after / null）算出重排後的 ID 序列。
+ * - 若來源等於目標、任一不在同層、或重排後順序與原順序完全相同，回傳 null（避免無意義請求）。
+ */
+export function computeReorderedFolderIds(
+  sortedSiblings: readonly Pick<Folder, 'id'>[],
+  draggedId: string,
+  targetId: string,
+  position: 'before' | 'after' | null
+): string[] | null {
+  if (!Array.isArray(sortedSiblings) || sortedSiblings.length < 2) return null;
+  if (!draggedId || !targetId || draggedId === targetId) return null;
+
+  const originalIds = sortedSiblings.map((f) => f.id);
+  const fromIdx = originalIds.indexOf(draggedId);
+  const toIdx = originalIds.indexOf(targetId);
+  if (fromIdx === -1 || toIdx === -1) return null;
+
+  let nextIds: string[];
+  if (position === 'before' || position === 'after') {
+    const remaining = [...originalIds];
+    remaining.splice(fromIdx, 1);
+    const targetIdx = remaining.indexOf(targetId);
+    if (targetIdx === -1) return null;
+    const insertIdx = position === 'before' ? targetIdx : targetIdx + 1;
+    remaining.splice(insertIdx, 0, draggedId);
+    nextIds = remaining;
+  } else {
+    const reordered = [...originalIds];
+    const [moved] = reordered.splice(fromIdx, 1);
+    reordered.splice(toIdx, 0, moved);
+    nextIds = reordered;
+  }
+
+  const unchanged =
+    nextIds.length === originalIds.length &&
+    nextIds.every((id, idx) => id === originalIds[idx]);
+  return unchanged ? null : nextIds;
+}
+
+/**
+ * 依游標垂直座標與資料夾列幾何高度判定插入落點屬於上半區（before）或下半區（after）。
+ * 若為無座標之程式化拖放事件或無有效高度，回傳 null 交由上層決策。
+ */
+function resolveFolderDropPosition(e: DragEvent): 'before' | 'after' | null {
+  const el = e.currentTarget as HTMLElement | null;
+  if (!el || typeof el.getBoundingClientRect !== 'function') return null;
+  const rect = el.getBoundingClientRect();
+  if (rect.height > 0 && Number.isFinite(e.clientY) && (e.clientY > 0 || rect.top !== 0)) {
+    return e.clientY < rect.top + rect.height / 2 ? 'before' : 'after';
+  }
+  return null;
 }
 
 /**
@@ -398,61 +466,184 @@ export function Sidebar({
   }
 
   // 讀取星標收藏（響應式連動全域 starredDocsMap，統一頂層活躍文件過濾並排除子頁面/卡片與已軟刪除文檔）
-  const activeDocsList = docsList.filter((d) => !d.deletedAt || d.deletedAt === 0);
-  const topLevelActiveDocs = getActiveTopLevelDocs(docMeta, {
-    referencedSubDocIds: knownSubDocIds.value,
-    cachedDocs: sharedDocsCache.value,
-  });
-  const trashDocsCount = docsList.filter((d) => isVisibleTrashDoc(d, knownSubDocIds.value)).length;
+  const activeDocsList = useMemo(
+    () => docsList.filter((d) => !d.deletedAt || d.deletedAt === 0),
+    [docsList]
+  );
+  const topLevelActiveDocs = useMemo(
+    () =>
+      getActiveTopLevelDocs(docMeta, {
+        referencedSubDocIds: knownSubDocIds.value,
+        cachedDocs: sharedDocsCache.value,
+      }),
+    [docMeta, knownSubDocIds.value, sharedDocsCache.value]
+  );
+  const trashDocsCount = useMemo(
+    () => docsList.filter((d) => isVisibleTrashDoc(d, knownSubDocIds.value)).length,
+    [docsList, knownSubDocIds.value]
+  );
+
+  // O(F + D) 預建立資料夾子節點與文件分桶索引，徹底消除遞迴渲染 O(F² + F·D) 瓶頸
+  const cleanFolders = useMemo(() => cleanActiveFolders(folders), [folders]);
+  const folderTreeIndex = useMemo(() => {
+    const idSet = new Set<string>();
+    const childrenMap = new Map<string, Folder[]>();
+    for (const f of cleanFolders) {
+      idSet.add(f.id);
+    }
+    const topLevel: Folder[] = [];
+    for (const f of cleanFolders) {
+      const pid = normalizeFolderParentId(f.parentId);
+      if (!pid || !idSet.has(pid) || pid === f.id) {
+        topLevel.push(f);
+      } else {
+        const list = childrenMap.get(pid);
+        if (list) list.push(f);
+        else childrenMap.set(pid, [f]);
+      }
+    }
+    return { idSet, childrenMap, topLevel };
+  }, [cleanFolders]);
+
+  const docsByFolderMap = useMemo(() => {
+    const map = new Map<string, DocSummary[]>();
+    for (const d of topLevelActiveDocs) {
+      const bucketKey = !d.folderId || d.folderId === 'folder-root' ? 'folder-root' : d.folderId;
+      const list = map.get(bucketKey);
+      if (list) list.push(d);
+      else map.set(bucketKey, [d]);
+    }
+    for (const list of map.values()) {
+      list.sort((a, b) => {
+        if ((a.order || 0) !== (b.order || 0)) return (a.order || 0) - (b.order || 0);
+        return (b.updatedAt || 0) - (a.updatedAt || 0);
+      });
+    }
+    return map;
+  }, [topLevelActiveDocs]);
 
   const currentStarredMap = starredDocsMap.value;
-  const starredDocs = topLevelActiveDocs.filter((d) => !!currentStarredMap[d.id]);
+  const starredDocs = useMemo(
+    () => topLevelActiveDocs.filter((d) => !!currentStarredMap[d.id]),
+    [topLevelActiveDocs, currentStarredMap]
+  );
 
   // 側邊欄拖放排序與跨資料夾移動狀態（同步以 ref 追蹤防止高速拖放或同幀派發時的閉包陳舊值）
-  const [dragItem, setDragItem] = useState<{ type: 'doc' | 'folder'; id: string; folderId?: string } | null>(null);
-  const dragItemRef = useRef<{ type: 'doc' | 'folder'; id: string; folderId?: string } | null>(null);
-  const updateDragItem = (next: { type: 'doc' | 'folder'; id: string; folderId?: string } | null) => {
+  type DragItemState = { type: 'doc' | 'folder'; id: string; folderId?: string };
+  type FolderDropIndicatorState = { targetId: string; position: 'before' | 'after' };
+  const [dragItem, setDragItem] = useState<DragItemState | null>(null);
+  const dragItemRef = useRef<DragItemState | null>(null);
+  const updateDragItem = (next: DragItemState | null) => {
     dragItemRef.current = next;
     setDragItem(next);
   };
   const [dragOverTargetId, setDragOverTargetId] = useState<string | null>(null);
+  const [folderDropIndicator, setFolderDropIndicator] = useState<FolderDropIndicatorState | null>(null);
+  const folderDropIndicatorRef = useRef<FolderDropIndicatorState | null>(null);
+  const updateFolderDropIndicator = (next: FolderDropIndicatorState | null) => {
+    const prev = folderDropIndicatorRef.current;
+    if (prev?.targetId === next?.targetId && prev?.position === next?.position) {
+      return;
+    }
+    folderDropIndicatorRef.current = next;
+    setFolderDropIndicator(next);
+  };
+  const clearDragState = () => {
+    updateDragItem(null);
+    setDragOverTargetId((prev) => (prev === null ? prev : null));
+    updateFolderDropIndicator(null);
+  };
+
+  const resolveActiveDragItem = (e: DragEvent): DragItemState | null => {
+    const current = dragItemRef.current || dragItem;
+    if (current) return current;
+    if (e.dataTransfer && typeof e.dataTransfer.getData === 'function') {
+      try {
+        const raw = e.dataTransfer.getData('text/plain');
+        if (raw && raw.startsWith('doc:')) {
+          return { type: 'doc', id: raw.slice(4) };
+        }
+        if (raw && raw.startsWith('folder:')) {
+          return { type: 'folder', id: raw.slice(7) };
+        }
+      } catch {
+        // 忽略瀏覽器安全限制或測試 mock 未實作造成的例外
+      }
+    }
+    return null;
+  };
+
+  const handleFolderDragOver = (e: DragEvent, targetFolderId: string) => {
+    const activeDrag = resolveActiveDragItem(e);
+    if (activeDrag?.type === 'folder') {
+      if (targetFolderId === 'folder-root' || activeDrag.id === targetFolderId) {
+        setDragOverTargetId((prev) => (prev === null ? prev : null));
+        updateFolderDropIndicator(null);
+        return;
+      }
+      const activeFolders = cleanActiveFolders(workspaceMeta.value?.folders || folders);
+      const draggedFolder = activeFolders.find((f) => f.id === activeDrag.id);
+      const targetFolder = activeFolders.find((f) => f.id === targetFolderId);
+      if (
+        !draggedFolder ||
+        !targetFolder ||
+        normalizeFolderParentId(draggedFolder.parentId) !== normalizeFolderParentId(targetFolder.parentId)
+      ) {
+        setDragOverTargetId((prev) => (prev === null ? prev : null));
+        updateFolderDropIndicator(null);
+        return;
+      }
+
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.dataTransfer) {
+        e.dataTransfer.dropEffect = 'move';
+      }
+      setDragOverTargetId((prev) => (prev === null ? prev : null));
+      const position = resolveFolderDropPosition(e) ?? 'after';
+      updateFolderDropIndicator({ targetId: targetFolderId, position });
+      return;
+    }
+
+    // 文件拖曳或外部資料拖曳：維持原本「移入目標資料夾／未分類」整列虛框提示
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.dataTransfer) {
+      e.dataTransfer.dropEffect = 'move';
+    }
+    updateFolderDropIndicator(null);
+    setDragOverTargetId((prev) => (prev === targetFolderId ? prev : targetFolderId));
+  };
+
+  const handleFolderDragLeave = (e: DragEvent, targetFolderId: string) => {
+    const related = e.relatedTarget as Node | null;
+    if (related && (e.currentTarget as HTMLElement).contains(related)) {
+      return;
+    }
+    setDragOverTargetId((prev) => (prev === targetFolderId ? null : prev));
+    if (folderDropIndicatorRef.current?.targetId === targetFolderId) {
+      updateFolderDropIndicator(null);
+    }
+  };
 
   const countFolderDocs = (folderId: string) => {
-    if (folderId === 'folder-root' || folderId === '') {
-      return topLevelActiveDocs.filter((d) => !d.folderId || d.folderId === 'folder-root').length;
-    }
-    return topLevelActiveDocs.filter((d) => d.folderId === folderId).length;
+    const key = !folderId || folderId === 'folder-root' ? 'folder-root' : folderId;
+    return docsByFolderMap.get(key)?.length ?? 0;
   };
 
   const getFolderDocs = (folderId: string) => {
-    const list = topLevelActiveDocs.filter((d) => {
-      if (folderId === 'folder-root' || folderId === '') {
-        return !d.folderId || d.folderId === 'folder-root';
-      }
-      return d.folderId === folderId;
-    });
-    return list.sort((a, b) => {
-      if ((a.order || 0) !== (b.order || 0)) return (a.order || 0) - (b.order || 0);
-      return (b.updatedAt || 0) - (a.updatedAt || 0);
-    });
+    const key = !folderId || folderId === 'folder-root' ? 'folder-root' : folderId;
+    return docsByFolderMap.get(key) ?? [];
   };
 
   const handleDropOnFolder = async (e: DragEvent, targetFolderId: string) => {
     e.preventDefault();
     e.stopPropagation();
-    setDragOverTargetId(null);
+    const activeIndicator = folderDropIndicatorRef.current;
+    const dropPositionFromEvent = resolveFolderDropPosition(e);
     const normalizedTarget = normalizeFolderId(targetFolderId);
-
-    let item = dragItemRef.current || dragItem;
-    if (!item && e.dataTransfer) {
-      const raw = e.dataTransfer.getData('text/plain');
-      if (raw && raw.startsWith('doc:')) {
-        item = { type: 'doc', id: raw.slice(4) };
-      } else if (raw && raw.startsWith('folder:')) {
-        item = { type: 'folder', id: raw.slice(7) };
-      }
-    }
-    updateDragItem(null);
+    const item = resolveActiveDragItem(e);
+    clearDragState();
     if (!item) return;
 
     if (item.type === 'doc') {
@@ -514,83 +705,44 @@ export function Sidebar({
           targetFolderId: normalizedTarget,
         });
       }
-    } else if (item.type === 'folder' && item.id !== targetFolderId && targetFolderId !== 'folder-root') {
+    } else if (item.type === 'folder') {
+      if (targetFolderId === 'folder-root' || item.id === targetFolderId) {
+        return;
+      }
       const prevMeta = workspaceMeta.value;
-      const prevFolders = prevMeta?.folders ? [...prevMeta.folders] : null;
-      const allSourceFolders = prevMeta?.folders || folders;
-      const customFolders = allSourceFolders.filter(
-        (f) => f.id !== 'folder-root' && f.name !== '根目錄'
+      const sourceFolders = prevMeta?.folders || folders;
+      const activeFolders = cleanActiveFolders(sourceFolders);
+      const draggedFolder = activeFolders.find((f) => f.id === item.id);
+      const targetFolder = activeFolders.find((f) => f.id === targetFolderId);
+      if (!draggedFolder || !targetFolder) {
+        return;
+      }
+
+      const draggedParent = normalizeFolderParentId(draggedFolder.parentId);
+      const targetParent = normalizeFolderParentId(targetFolder.parentId);
+      if (draggedParent !== targetParent) {
+        return;
+      }
+
+      const sortedSiblings = getSortedSiblingFolders(sourceFolders, targetParent);
+      const dropPosition =
+        dropPositionFromEvent ??
+        (activeIndicator?.targetId === targetFolderId ? activeIndicator.position : null);
+      const nextOrderedIds = computeReorderedFolderIds(
+        sortedSiblings,
+        draggedFolder.id,
+        targetFolder.id,
+        dropPosition
       );
-      const draggedFolder = customFolders.find((f) => f.id === item!.id);
-      const targetFolder = customFolders.find((f) => f.id === targetFolderId);
-      if (draggedFolder && targetFolder) {
-        const draggedParent = normalizeFolderId(draggedFolder.parentId);
-        const targetParent = normalizeFolderId(targetFolder.parentId);
-        const isSameParent = draggedParent === targetParent;
+      if (!nextOrderedIds) {
+        return;
+      }
 
-        const targetList = isSameParent
-          ? customFolders.filter((f) => normalizeFolderId(f.parentId) === targetParent)
-          : customFolders;
-        const fromIdx = targetList.findIndex((f) => f.id === item!.id);
-        const toIdx = targetList.findIndex((f) => f.id === targetFolderId);
-
-        if (fromIdx !== -1 && toIdx !== -1) {
-          const reordered = [...targetList];
-          const [moved] = reordered.splice(fromIdx, 1);
-          reordered.splice(toIdx, 0, moved);
-          const reorderedOrderMap = new Map<string, number>();
-          reordered.forEach((f, idx) => reorderedOrderMap.set(f.id, idx + 1));
-
-          const prevOrderById = new Map<string, number>();
-          customFolders.forEach((f) => prevOrderById.set(f.id, f.order ?? 0));
-
-          const nextFolders = isSameParent
-            ? customFolders
-                .map((f) =>
-                  reorderedOrderMap.has(f.id) ? { ...f, order: reorderedOrderMap.get(f.id)! } : f
-                )
-                .sort((a, b) => {
-                  if (normalizeFolderId(a.parentId) === targetParent && normalizeFolderId(b.parentId) === targetParent) {
-                    return (a.order || 0) - (b.order || 0);
-                  }
-                  return 0;
-                })
-            : reordered.map((f, idx) => ({ ...f, order: idx + 1 }));
-
-          const changedFolders = reordered
-            .map((f, idx) => ({ ...f, order: idx + 1 }))
-            .filter((f) => prevOrderById.get(f.id) !== f.order);
-
-          if (prevMeta) {
-            workspaceMeta.value = {
-              ...prevMeta,
-              folders: nextFolders,
-            };
-          }
-          if (currentWorkspaceId && changedFolders.length > 0) {
-            try {
-              const updatedList = await Promise.all(
-                changedFolders.map((f) =>
-                  ApiService.updateFolder(currentWorkspaceId, f.id, { order: f.order })
-                )
-              );
-              for (const updated of updatedList) {
-                if (updated) {
-                  applyLocalFolderUpdate(updated, currentWorkspaceId);
-                }
-              }
-            } catch (err: any) {
-              const latestMeta = workspaceMeta.value;
-              if (latestMeta && prevFolders) {
-                workspaceMeta.value = {
-                  ...latestMeta,
-                  folders: prevFolders,
-                };
-              }
-              toastMessage.value = { text: `更新資料夾順序失敗：${err?.message || '請稍後再試'}` };
-            }
-          }
-        }
+      const wsId = currentWorkspaceId || prevMeta?.workspaceId || '';
+      if (wsId) {
+        void enqueueFolderReorder(wsId, targetParent, nextOrderedIds);
+      } else {
+        applyLocalFoldersReorder('', targetParent, nextOrderedIds);
       }
     }
   };
@@ -598,20 +750,12 @@ export function Sidebar({
   const handleDropOnDoc = async (e: DragEvent, targetDoc: DocSummary) => {
     e.preventDefault();
     e.stopPropagation();
-    setDragOverTargetId(null);
-    let activeDrag = dragItemRef.current || dragItem;
-    if (!activeDrag && e.dataTransfer) {
-      const raw = e.dataTransfer.getData('text/plain');
-      if (raw && raw.startsWith('doc:')) {
-        activeDrag = { type: 'doc', id: raw.slice(4) };
-      }
-    }
+    const activeDrag = resolveActiveDragItem(e);
+    clearDragState();
     if (!activeDrag || activeDrag.type !== 'doc' || activeDrag.id === targetDoc.id) {
-      updateDragItem(null);
       return;
     }
     const draggedDocId = activeDrag.id;
-    updateDragItem(null);
 
     const prevMeta = workspaceMeta.value;
     const targetFolder = normalizeFolderId(targetDoc.folderId);
@@ -1139,15 +1283,17 @@ export function Sidebar({
     <Fragment>
       {/* 空間成員管理與 Email 邀請彈窗 */}
       {(showMembersModal || showWorkspaceMembersModal.value) && (
-        <WorkspaceMembersModal
-          workspace={currentWsObj || null}
-          currentWorkspaceId={currentWorkspaceId}
-          onClose={() => {
-            setShowMembersModal(false);
-            showWorkspaceMembersModal.value = false;
-          }}
-          onMembersUpdated={() => loadWorkspaces()}
-        />
+        <Suspense fallback={null}>
+          <WorkspaceMembersModal
+            workspace={currentWsObj || null}
+            currentWorkspaceId={currentWorkspaceId}
+            onClose={() => {
+              setShowMembersModal(false);
+              showWorkspaceMembersModal.value = false;
+            }}
+            onMembersUpdated={() => loadWorkspaces()}
+          />
+        </Suspense>
       )}
 
       {/* 電腦桌面版安裝引導彈窗 (PWA / 獨立視窗快捷方式) */}
@@ -1292,16 +1438,23 @@ export function Sidebar({
     );
   }
 
-  // 計算自訂資料夾與全工作區標籤清單（供空態提示與列表渲染共用）
-  const cleanFolders = folders
-    .filter((f) => f.id !== 'folder-root' && f.name !== '根目錄' && (!f.deletedAt || f.deletedAt === 0))
-    .sort((a, b) => (a.order || 0) - (b.order || 0));
+  // 計算自訂資料夾與全工作區標籤清單（與 FileExplorer / MobileHomeView / 後端 GetMeta 100% 同步）
   const hasCustomFolders = cleanFolders.length > 0;
 
-  const workspaceTagSet = new Set<string>(customWorkspaceTags.value);
+  const workspaceTagSet = new Set<string>();
+  const workspaceTagCounts = new Map<string, number>();
+  customWorkspaceTags.value.forEach((raw) => {
+    const clean = normalizeInlineTag(raw);
+    if (clean) workspaceTagSet.add(clean);
+  });
   activeDocsList.forEach((d) => {
-    (d.tags || []).forEach((t) => {
-      if (t) workspaceTagSet.add(t);
+    const seenInDoc = new Set<string>();
+    (d.tags || []).forEach((raw) => {
+      const clean = normalizeInlineTag(raw);
+      if (!clean || seenInDoc.has(clean)) return;
+      seenInDoc.add(clean);
+      workspaceTagSet.add(clean);
+      workspaceTagCounts.set(clean, (workspaceTagCounts.get(clean) || 0) + 1);
     });
   });
   const allWorkspaceTags = Array.from(workspaceTagSet);
@@ -1322,6 +1475,7 @@ export function Sidebar({
       )}
       <aside
         class="nraft-sidebar"
+        aria-label="工作區導航側邊欄"
         onTouchStart={handleTouchStart}
         onTouchEnd={handleTouchEnd}
       >
@@ -1523,7 +1677,7 @@ export function Sidebar({
         </button>
 
         {/* 五大主導航全圓角膠囊清單 */}
-        <nav class="nraft-sidebar__nav-group">
+        <nav class="nraft-sidebar__nav-group" aria-label="工作區主要導航">
           {/* 1. 所有文件 */}
           <div
             class={`nraft-sidebar__nav-item ${activeView.value === 'explorer' && activeFolderId.value === 'all' ? 'nraft-sidebar__nav-item--active' : ''}`}
@@ -1781,6 +1935,7 @@ export function Sidebar({
                   type="text"
                   class="nraft-sidebar-new-folder-input"
                   placeholder="輸入資料夾名稱..."
+                  aria-label="輸入新資料夾名稱"
                   value={newFolderName}
                   onInput={(e) => setNewFolderName((e.target as HTMLInputElement).value)}
                   onKeyDown={(e) => {
@@ -1813,11 +1968,8 @@ export function Sidebar({
                 <div class="nraft-sidebar__folder-tree-node">
                   <div
                     class={`nraft-sidebar__folder-row ${activeView.value === 'explorer' && activeFolderId.value === 'folder-root' ? 'active' : ''} ${dragOverTargetId === 'folder-root' ? 'drag-over' : ''}`}
-                    onDragOver={(e) => {
-                      e.preventDefault();
-                      setDragOverTargetId('folder-root');
-                    }}
-                    onDragLeave={() => setDragOverTargetId(null)}
+                    onDragOver={(e) => handleFolderDragOver(e as any, 'folder-root')}
+                    onDragLeave={(e) => handleFolderDragLeave(e as any, 'folder-root')}
                     onDrop={(e) => handleDropOnFolder(e as any, 'folder-root')}
                     onClick={() => {
                       activeTag.value = null;
@@ -1870,9 +2022,13 @@ export function Sidebar({
                           draggable={true}
                           onDragStart={(e) => {
                             updateDragItem({ type: 'doc', id: doc.id, folderId: 'folder-root' });
-                            e.dataTransfer?.setData('text/plain', `doc:${doc.id}`);
+                            if (e.dataTransfer) {
+                              e.dataTransfer.effectAllowed = 'move';
+                              e.dataTransfer.setData('text/plain', `doc:${doc.id}`);
+                            }
                           }}
                           onDragOver={(e) => e.preventDefault()}
+                          onDragEnd={clearDragState}
                           onDrop={(e) => handleDropOnDoc(e as any, doc)}
                           class={`nraft-sidebar__doc-item ${doc.id === currentDocId && activeView.value === 'editor' ? 'nraft-sidebar__doc-item--active' : ''}`}
                           onClick={() => {
@@ -1897,7 +2053,7 @@ export function Sidebar({
 
             {/* 自訂資料夾列表（支援多層樹狀縮排、循環參照防禦與過濾 folder-root / 已軟刪除 /「根目錄」） */}
             {(() => {
-              const folderIdSet = new Set(cleanFolders.map((f) => f.id));
+              const { childrenMap, topLevel: topLevelFolders } = folderTreeIndex;
 
               const renderFolderNode = (f: Folder, depth: number, pathVisited: Set<string>): any => {
                 if (pathVisited.has(f.id) || depth > 8) return null;
@@ -1910,9 +2066,24 @@ export function Sidebar({
                 const fCount = countFolderDocs(f.id);
                 const isExpanded = !!expandedFolders[f.id] || isCreatingSubfolder;
                 const folderDocs = isExpanded ? getFolderDocs(f.id) : [];
-                const childFolders = cleanFolders.filter(
-                  (cf) => cf.parentId === f.id && cf.id !== f.id && !nextVisited.has(cf.id)
-                );
+                const rawChildren = childrenMap.get(f.id);
+                const childFolders = rawChildren
+                  ? rawChildren.filter((cf) => !nextVisited.has(cf.id))
+                  : [];
+                const isDragging = dragItem?.type === 'folder' && dragItem.id === f.id;
+                const dropPosition =
+                  folderDropIndicator?.targetId === f.id ? folderDropIndicator.position : undefined;
+                const folderRowClass = [
+                  'nraft-sidebar__folder-row',
+                  isFolderActive ? 'active' : '',
+                  dragOverTargetId === f.id ? 'drag-over' : '',
+                  isDragging ? 'nraft-sidebar__folder-row--dragging' : '',
+                  dropPosition === 'before' ? 'nraft-sidebar__folder-row--drop-before' : '',
+                  dropPosition === 'after' ? 'nraft-sidebar__folder-row--drop-after' : '',
+                  isRenaming ? 'is-renaming' : '',
+                ]
+                  .filter(Boolean)
+                  .join(' ');
 
                 return (
                   <div
@@ -1922,22 +2093,30 @@ export function Sidebar({
                     style={depth > 0 ? ({ '--folder-depth': depth } as any) : undefined}
                   >
                     <div
+                      data-folder-id={f.id}
+                      data-drop-position={dropPosition}
                       draggable={(isRenaming ? 'false' : 'true') as any}
                       onDragStart={(e) => {
                         if (isRenaming) {
                           e.preventDefault();
                           return;
                         }
-                        updateDragItem({ type: 'folder', id: f.id });
-                        e.dataTransfer?.setData('text/plain', `folder:${f.id}`);
+                        e.stopPropagation();
+                        updateDragItem({
+                          type: 'folder',
+                          id: f.id,
+                          folderId: normalizeFolderParentId(f.parentId),
+                        });
+                        if (e.dataTransfer) {
+                          e.dataTransfer.effectAllowed = 'move';
+                          e.dataTransfer.setData('text/plain', `folder:${f.id}`);
+                        }
                       }}
-                      onDragOver={(e) => {
-                        e.preventDefault();
-                        setDragOverTargetId(f.id);
-                      }}
-                      onDragLeave={() => setDragOverTargetId(null)}
+                      onDragOver={(e) => handleFolderDragOver(e as any, f.id)}
+                      onDragLeave={(e) => handleFolderDragLeave(e as any, f.id)}
+                      onDragEnd={clearDragState}
                       onDrop={(e) => handleDropOnFolder(e as any, f.id)}
-                      class={`nraft-sidebar__folder-row ${isFolderActive ? 'active' : ''} ${dragOverTargetId === f.id ? 'drag-over' : ''} ${isRenaming ? 'is-renaming' : ''}`}
+                      class={folderRowClass}
                       onClick={() => {
                         if (isRenaming) return;
                         activeTag.value = null;
@@ -2052,6 +2231,7 @@ export function Sidebar({
                               class="nraft-sidebar-new-folder-input nraft-sidebar-new-subfolder-input"
                               data-testid={`subfolder-create-input-${f.id}`}
                               placeholder="輸入子資料夾名稱..."
+                              aria-label={`在 ${f.name} 下輸入子資料夾名稱`}
                               value={subfolderDraft}
                               onCompositionStart={() => {
                                 isSubfolderComposingRef.current = true;
@@ -2091,9 +2271,13 @@ export function Sidebar({
                             draggable={true}
                             onDragStart={(e) => {
                               updateDragItem({ type: 'doc', id: doc.id, folderId: f.id });
-                              e.dataTransfer?.setData('text/plain', `doc:${doc.id}`);
+                              if (e.dataTransfer) {
+                                e.dataTransfer.effectAllowed = 'move';
+                                e.dataTransfer.setData('text/plain', `doc:${doc.id}`);
+                              }
                             }}
                             onDragOver={(e) => e.preventDefault()}
+                            onDragEnd={clearDragState}
                             onDrop={(e) => handleDropOnDoc(e as any, doc)}
                             class={`nraft-sidebar__doc-item ${doc.id === currentDocId && activeView.value === 'editor' ? 'nraft-sidebar__doc-item--active' : ''}`}
                             onClick={() => {
@@ -2116,27 +2300,25 @@ export function Sidebar({
                 );
               };
 
-              const topLevelFolders = cleanFolders.filter(
-                (f) => !f.parentId || f.parentId === 'folder-root' || !folderIdSet.has(f.parentId)
-              );
               const nodes = topLevelFolders.map((f) => renderFolderNode(f, 0, new Set()));
 
-              // 標記所有從頂層可達的資料夾，區分「正常收合未渲染的子資料夾」與「真正無法連回頂層的環狀孤島」
+              // 標記所有從頂層可達的資料夾，區分「正常收合未渲染的子資料夾」與「真正無法連回頂層的環狀孤島」（O(F) BFS）
               const reachableFromTop = new Set<string>();
-              const markReachable = (startIds: string[]) => {
-                const queue = [...startIds];
-                while (queue.length > 0) {
-                  const currId = queue.shift()!;
-                  if (reachableFromTop.has(currId)) continue;
-                  reachableFromTop.add(currId);
-                  for (const cf of cleanFolders) {
-                    if (cf.parentId === currId && !reachableFromTop.has(cf.id)) {
+              const queue = topLevelFolders.map((f) => f.id);
+              let head = 0;
+              while (head < queue.length) {
+                const currId = queue[head++];
+                if (reachableFromTop.has(currId)) continue;
+                reachableFromTop.add(currId);
+                const kids = childrenMap.get(currId);
+                if (kids) {
+                  for (const cf of kids) {
+                    if (!reachableFromTop.has(cf.id)) {
                       queue.push(cf.id);
                     }
                   }
                 }
-              };
-              markReachable(topLevelFolders.map((f) => f.id));
+              }
 
               for (const f of cleanFolders) {
                 if (!reachableFromTop.has(f.id)) {
@@ -2182,15 +2364,24 @@ export function Sidebar({
                     type="text"
                     autoFocus
                     placeholder="搜尋標籤"
+                    aria-label="搜尋或新增標籤"
                     value={tagFilterQuery}
                     onInput={(e) => setTagFilterQuery((e.target as HTMLInputElement).value)}
                     onKeyDown={(e) => {
-                      if (e.key === 'Enter') {
+                      if (e.key === 'Enter' && !e.isComposing) {
                         e.preventDefault();
-                        const cleaned = tagFilterQuery.trim().replace(/^#+/, '');
+                        const cleaned = normalizeInlineTag(tagFilterQuery);
                         if (cleaned) {
-                          addWorkspaceTag(cleaned);
-                          handleSelectTag(cleaned);
+                          const existing = allWorkspaceTags.find(
+                            (t) => t.toLowerCase() === cleaned.toLowerCase()
+                          );
+                          if (existing) {
+                            // 嚴禁把既有文章內文 #標籤反向寫入 customWorkspaceTags，直接跳轉篩選
+                            handleSelectTag(existing);
+                          } else {
+                            addWorkspaceTag(cleaned);
+                            handleSelectTag(cleaned);
+                          }
                           setTagFilterQuery('');
                         }
                       } else if (e.key === 'Escape') {
@@ -2203,14 +2394,12 @@ export function Sidebar({
 
                 <div class="popover-tags-list">
                   {(() => {
-                    let filteredTags = allWorkspaceTags;
-                    if (tagFilterQuery.trim()) {
-                      const q = tagFilterQuery.trim().toLowerCase().replace(/^#+/, '');
-                      filteredTags = filteredTags.filter((t) => t.toLowerCase().includes(q));
-                    }
-
-                    const queryTrimmed = tagFilterQuery.trim().replace(/^#+/, '');
-                    const exactMatch = filteredTags.some((t) => t.toLowerCase() === queryTrimmed.toLowerCase());
+                    const queryTrimmed = normalizeInlineTag(tagFilterQuery);
+                    const q = queryTrimmed.toLowerCase();
+                    const filteredTags = q
+                      ? allWorkspaceTags.filter((t) => t.toLowerCase().includes(q))
+                      : allWorkspaceTags;
+                    const exactMatch = allWorkspaceTags.some((t) => t.toLowerCase() === q);
 
                     return (
                       <Fragment>
@@ -2272,7 +2461,7 @@ export function Sidebar({
                 const isTagActive =
                   activeView.value === 'explorer' &&
                   (activeFolderId.value === `tag:${tag}` || activeTag.value === tag);
-                const count = activeDocsList.filter((d) => (d.tags || []).includes(tag)).length;
+                const count = workspaceTagCounts.get(tag) || 0;
                 return (
                   <div
                     key={tag}

@@ -526,16 +526,24 @@ export const applyThemeAndAccent = (theme: AppTheme, accent: string) => {
       window.matchMedia('(prefers-color-scheme: dark)').matches;
   }
   const resolvedTheme: 'dark' | 'light' = isDark ? 'dark' : 'light';
+  const shellBg = isDark ? '#1E1F20' : '#F0F4F9';
   root.setAttribute('data-resolved-theme', resolvedTheme);
-  root.style.colorScheme = resolvedTheme;
+  if (isDark) {
+    root.style.colorScheme = 'dark';
+  } else {
+    root.style.colorScheme = 'light';
+    root.style.colorScheme = 'only light';
+  }
+  root.style.backgroundColor = shellBg;
   root.classList.toggle('dark-theme', isDark);
   root.classList.toggle('light-theme', !isDark);
   if (document.body) {
     document.body.classList.toggle('dark-theme', isDark);
     document.body.classList.toggle('light-theme', !isDark);
+    document.body.style.backgroundColor = shellBg;
   }
 
-  // 同步 <meta name="color-scheme">（system 模式為 'light dark'，顯式模式為 resolvedTheme）
+  // 同步 <meta name="color-scheme">（system 模式為 'light dark'，顯式深色為 'dark'，顯式淺色為 'only light' 以 Opt-out 行動瀏覽器 Auto Dark Mode 反轉）
   let colorSchemeMeta = document.querySelector('meta[name="color-scheme"]');
   if (!colorSchemeMeta && document.head) {
     colorSchemeMeta = document.createElement('meta');
@@ -545,7 +553,7 @@ export const applyThemeAndAccent = (theme: AppTheme, accent: string) => {
   if (colorSchemeMeta) {
     colorSchemeMeta.setAttribute(
       'content',
-      normalizedTheme === 'system' ? 'light dark' : resolvedTheme
+      normalizedTheme === 'system' ? 'light dark' : (isDark ? 'dark' : 'only light')
     );
   }
 
@@ -557,7 +565,18 @@ export const applyThemeAndAccent = (theme: AppTheme, accent: string) => {
     document.head.appendChild(themeColorMeta);
   }
   if (themeColorMeta) {
-    themeColorMeta.setAttribute('content', isDark ? '#1E1F20' : '#F0F4F9');
+    themeColorMeta.setAttribute('content', shellBg);
+  }
+
+  // 同步 <meta name="apple-mobile-web-app-status-bar-style">（對齊 iOS Safari / PWA 狀態列樣式）
+  let appleStatusBarMeta = document.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]');
+  if (!appleStatusBarMeta && document.head) {
+    appleStatusBarMeta = document.createElement('meta');
+    appleStatusBarMeta.setAttribute('name', 'apple-mobile-web-app-status-bar-style');
+    document.head.appendChild(appleStatusBarMeta);
+  }
+  if (appleStatusBarMeta) {
+    appleStatusBarMeta.setAttribute('content', isDark ? 'black-translucent' : 'default');
   }
 
   // 命中 6 組預設強調色時清除 inline 覆寫，讓 CSS [data-accent][data-resolved-theme="dark"] 雙態色票正常生效

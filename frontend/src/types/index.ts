@@ -401,6 +401,11 @@ export interface AIChatMessage {
   isError?: boolean;
   isWelcome?: boolean;
   showQuickActions?: boolean;
+  resolvedModel?: string;
+  fallbackFrom?: string;
+  retryPrompt?: string;
+  retryAction?: string;
+  retryImages?: AIChatImage[];
   timestamp: string;
 }
 

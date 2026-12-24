@@ -20,7 +20,7 @@
     width: 100vw !important;
     height: 100vh !important;
     height: 100dvh !important;
-    background: rgba(15, 23, 42, 0.45) !important;
+    background: var(--gm-scrim, rgba(15, 23, 42, 0.42)) !important;
     backdrop-filter: blur(4px) !important;
     -webkit-backdrop-filter: blur(4px) !important;
     z-index: 6000 !important;
@@ -70,7 +70,7 @@
       display: none !important;
     }
 
-    // 平板尺寸 (768px ~ 1023.99px)
+    // 平板尺寸 (768px ~ 1023.98px)
     @include tablet {
       width: 280px !important;
       min-width: 280px !important;

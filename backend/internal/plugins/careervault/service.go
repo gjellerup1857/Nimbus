@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -1336,6 +1337,24 @@ var offlineSkillCatalog = []string{
 	"PyTorch", "TensorFlow", "Product Management", "Agile", "Scrum", "SEO", "ATS",
 }
 
+var (
+	offlineShortSkillRegexOnce sync.Once
+	offlineShortSkillRegexMap  map[string]*regexp.Regexp
+)
+
+func getOfflineShortSkillRegexMap() map[string]*regexp.Regexp {
+	offlineShortSkillRegexOnce.Do(func() {
+		m := make(map[string]*regexp.Regexp)
+		for _, skill := range offlineSkillCatalog {
+			if len(strings.ToLower(skill)) <= 2 {
+				m[skill] = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])` + regexp.QuoteMeta(skill) + `(?:$|[^a-z0-9])`)
+			}
+		}
+		offlineShortSkillRegexMap = m
+	})
+	return offlineShortSkillRegexMap
+}
+
 func parseJDRequirementsOffline(rawText string, ld *parsedJobPostingLD) JDRequirements {
 	req := JDRequirements{
 		MustHaveSkills:   []string{},
@@ -1354,12 +1373,12 @@ func parseJDRequirementsOffline(rawText string, ld *parsedJobPostingLD) JDRequir
 	}
 
 	lower := strings.ToLower(rawText)
+	shortSkillRegexes := getOfflineShortSkillRegexMap()
 	for _, skill := range offlineSkillCatalog {
 		sl := strings.ToLower(skill)
 		if len(sl) <= 2 {
-			// 短技術名（如 Go / AI / C#）以邊界匹配防誤判
-			re := regexp.MustCompile(`(?i)(?:^|[^a-z0-9])` + regexp.QuoteMeta(skill) + `(?:$|[^a-z0-9])`)
-			if re.MatchString(rawText) {
+			// 短技術名（如 Go / AI / C#）以預編譯邊界正則防誤判，避免迴圈內重複編譯
+			if re := shortSkillRegexes[skill]; re != nil && re.MatchString(rawText) {
 				req.MustHaveSkills = append(req.MustHaveSkills, skill)
 			}
 		} else if strings.Contains(lower, sl) {

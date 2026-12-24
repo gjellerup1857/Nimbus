@@ -1,12 +1,9 @@
 package handler
 
 import (
-	"context"
-	"encoding/json"
 	"net/http"
 	"net/url"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"unicode/utf8"
 
@@ -61,19 +58,15 @@ func resolveActorDisplayName(dataDir, userID, userEmail string) string {
 	return "使用者"
 }
 
-// ResolveUserRecordByID 依 userID 查詢使用者完整資料（供評論顯示名稱使用）
-// 相容磁碟標準 map[email]model.User 格式與舊版 []model.User 陣列格式
+// ResolveUserRecordByID 依 userID 查詢使用者完整資料（優先走零鎖 UserCache 避免無鎖讀 users.json；相容舊版 []model.User 陣列格式）
 func ResolveUserRecordByID(dataDir, userID string) (model.User, bool) {
-	usersPath := filepath.Join(dataDir, "users.json")
-	var usersMap map[string]model.User
-	if err := storage.ReadJSON(usersPath, &usersMap); err == nil && len(usersMap) > 0 {
-		for _, u := range usersMap {
-			if u.ID == userID {
-				return u, true
-			}
-		}
-		return model.User{}, false
+	if u, _ := ResolveUserByID(dataDir, userID); u != nil {
+		return *u, true
 	}
+	// 僅在舊版陣列格式 fallback 時加鎖讀取，杜絕無鎖讀盤競態
+	unlock := lockUsersFile(dataDir)
+	defer unlock()
+	usersPath := filepath.Join(dataDir, "users.json")
 	var usersSlice []model.User
 	if err := storage.ReadJSON(usersPath, &usersSlice); err == nil {
 		for _, u := range usersSlice {
@@ -83,6 +76,40 @@ func ResolveUserRecordByID(dataDir, userID string) (model.User, bool) {
 		}
 	}
 	return model.User{}, false
+}
+
+// stripInlineCommentMarkup 以單趟純字串掃描剝除 `@{cmt:<commentID>|<inner>}` 外殼並保留 <inner>（消除動態 regexp.MustCompile）
+func stripInlineCommentMarkup(content, commentID string) (string, bool) {
+	if commentID == "" || !strings.Contains(content, "@{cmt:") {
+		return content, false
+	}
+	prefix := "@{cmt:" + commentID + "|"
+	if !strings.Contains(content, prefix) {
+		return content, false
+	}
+	var sb strings.Builder
+	sb.Grow(len(content))
+	changed := false
+	pos := 0
+	for {
+		idx := strings.Index(content[pos:], prefix)
+		if idx < 0 {
+			sb.WriteString(content[pos:])
+			break
+		}
+		start := pos + idx
+		innerStart := start + len(prefix)
+		closeRel := strings.IndexByte(content[innerStart:], '}')
+		if closeRel < 0 {
+			sb.WriteString(content[pos:])
+			break
+		}
+		sb.WriteString(content[pos:start])
+		sb.WriteString(content[innerStart : innerStart+closeRel])
+		pos = innerStart + closeRel + 1
+		changed = true
+	}
+	return sb.String(), changed
 }
 
 // ListReminders 取得工作區內當前使用者可見的所有提醒事項（獨立建立 + 任務提醒 + 區塊提醒）
@@ -129,14 +156,10 @@ func (h *TaskHandler) ListReminders(w http.ResponseWriter, r *http.Request) {
 		filtered = append(filtered, item)
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]interface{}{
-		"code": 0,
-		"data": map[string]interface{}{
-			"reminders":     filtered,
-			"activeCount":   activeCount,
-			"resolvedCount": resolvedCount,
-		},
+	writeOK(w, map[string]interface{}{
+		"reminders":     filtered,
+		"activeCount":   activeCount,
+		"resolvedCount": resolvedCount,
 	})
 }
 
@@ -167,8 +190,8 @@ func (h *TaskHandler) CreateReminder(w http.ResponseWriter, r *http.Request) {
 		BlockID    string `json:"blockId"`
 		DocTitle   string `json:"docTitle"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
-		http.Error(w, `{"error":"Invalid request payload"}`, http.StatusBadRequest)
+	if err := decodeJSON(w, r, 1<<20, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "Invalid request payload")
 		return
 	}
 
@@ -240,12 +263,8 @@ func (h *TaskHandler) CreateReminder(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]interface{}{
-		"code": 0,
-		"data": map[string]interface{}{
-			"reminder": created,
-		},
+	writeOK(w, map[string]interface{}{
+		"reminder": created,
 	})
 }
 
@@ -275,8 +294,8 @@ func (h *TaskHandler) PatchReminder(w http.ResponseWriter, r *http.Request) {
 		ReminderAt *int64  `json:"reminderAt,omitempty"`
 		Resolved   *bool   `json:"resolved,omitempty"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
-		http.Error(w, `{"error":"Invalid request payload"}`, http.StatusBadRequest)
+	if err := decodeJSON(w, r, 1<<20, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "Invalid request payload")
 		return
 	}
 	if req.ReminderAt != nil && *req.ReminderAt < 0 {
@@ -347,30 +366,21 @@ func (h *TaskHandler) PatchReminder(w http.ResponseWriter, r *http.Request) {
 		unlock()
 
 		if r2Pub := h.effectiveR2Publisher(); r2Pub != nil && wsOwnerEmail != "" {
-			docSnap := doc
-			dispatchR2Job(h.effectiveR2Queue(), "doc:"+wsID+":"+docSnap.ID, func(ctx context.Context) error {
-				err := r2Pub.SyncWorkspaceDoc(ctx, wsOwnerEmail, wsID, docSnap.FolderID, docSnap.ID, docSnap)
-				logR2SyncErr("SyncWorkspaceDoc", wsID, docSnap.ID, err)
-				return err
-			})
+			dispatchDocR2Sync(h.effectiveR2Queue(), r2Pub, wsOwnerEmail, wsID, doc)
 		}
 
 		var resolvedAt int64
 		if req.Resolved != nil && *req.Resolved {
 			resolvedAt = nowMs
 		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]interface{}{
-			"code": 0,
-			"data": map[string]interface{}{
-				"reminder": model.ReminderItem{
-					ID:         remID,
-					Source:     "block",
-					DocID:      docID,
-					BlockID:    blockID,
-					ResolvedAt: resolvedAt,
-					UpdatedAt:  nowMs,
-				},
+		writeOK(w, map[string]interface{}{
+			"reminder": model.ReminderItem{
+				ID:         remID,
+				Source:     "block",
+				DocID:      docID,
+				BlockID:    blockID,
+				ResolvedAt: resolvedAt,
+				UpdatedAt:  nowMs,
 			},
 		})
 		return
@@ -429,12 +439,8 @@ func (h *TaskHandler) PatchReminder(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]interface{}{
-		"code": 0,
-		"data": map[string]interface{}{
-			"reminder": updated,
-		},
+	writeOK(w, map[string]interface{}{
+		"reminder": updated,
 	})
 }
 
@@ -483,12 +489,8 @@ func (h *TaskHandler) DeleteReminder(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]interface{}{
-		"code": 0,
-		"data": map[string]interface{}{
-			"deletedId": remID,
-		},
+	writeOK(w, map[string]interface{}{
+		"deletedId": remID,
 	})
 }
 
@@ -554,10 +556,6 @@ func (h *TaskHandler) DeleteNotification(w http.ResponseWriter, r *http.Request)
 				return
 			}
 			modified := false
-			var inlinePattern *regexp.Regexp
-			if commentID != "" {
-				inlinePattern = regexp.MustCompile(`@\{cmt:` + regexp.QuoteMeta(commentID) + `\|([^}]+)\}`)
-			}
 			for i := range doc.Blocks {
 				if doc.Blocks[i].ID != notif.BlockID {
 					continue
@@ -578,21 +576,18 @@ func (h *TaskHandler) DeleteNotification(w http.ResponseWriter, r *http.Request)
 						doc.Blocks[i].Meta["comments"] = nextList
 					}
 				}
-				if inlinePattern != nil && strings.Contains(doc.Blocks[i].Content, "@{cmt:") {
-					cleaned := inlinePattern.ReplaceAllString(doc.Blocks[i].Content, "$1")
-					if cleaned != doc.Blocks[i].Content {
-						doc.Blocks[i].Content = cleaned
-						modified = true
-					}
+				if cleaned, changed := stripInlineCommentMarkup(doc.Blocks[i].Content, commentID); changed {
+					doc.Blocks[i].Content = cleaned
+					modified = true
 				}
 				break
 			}
 			if modified {
 				doc.UpdatedAt = h.now().UnixMilli()
 				doc.Revision++
-				if writeErr := storage.WriteJSONAtomic(docPath, doc); writeErr != nil {
+				if saveErr := storage.WriteJSONAtomic(docPath, doc); saveErr != nil {
 					unlock()
-					http.Error(w, `{"error":"Failed to persist comment deletion"}`, http.StatusInternalServerError)
+					writeErr(w, http.StatusInternalServerError, "Failed to persist comment deletion")
 					return
 				}
 				wsOwnerEmail := ResolveWorkspaceOwnerEmail(h.DataDir, wsID)
@@ -600,12 +595,7 @@ func (h *TaskHandler) DeleteNotification(w http.ResponseWriter, r *http.Request)
 				unlock()
 
 				if r2Pub := h.effectiveR2Publisher(); r2Pub != nil && wsOwnerEmail != "" {
-					docSnap := doc
-					dispatchR2Job(h.effectiveR2Queue(), "doc:"+wsID+":"+docSnap.ID, func(ctx context.Context) error {
-						err := r2Pub.SyncWorkspaceDoc(ctx, wsOwnerEmail, wsID, docSnap.FolderID, docSnap.ID, docSnap)
-						logR2SyncErr("SyncWorkspaceDoc", wsID, docSnap.ID, err)
-						return err
-					})
+					dispatchDocR2Sync(h.effectiveR2Queue(), r2Pub, wsOwnerEmail, wsID, doc)
 				}
 				deletedCommentInfo = map[string]string{
 					"docId":     notif.DocID,
@@ -641,11 +631,7 @@ func (h *TaskHandler) DeleteNotification(w http.ResponseWriter, r *http.Request)
 		respData["deletedComment"] = deletedCommentInfo
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]interface{}{
-		"code": 0,
-		"data": respData,
-	})
+	writeOK(w, respData)
 }
 
 // CreateComment 在指定文件的指定區塊新增／回覆評論，寫入文件並同步通知中心
@@ -669,8 +655,8 @@ func (h *TaskHandler) CreateComment(w http.ResponseWriter, r *http.Request) {
 		Content string `json:"content"`
 		Quote   string `json:"quote"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
-		http.Error(w, `{"error":"Invalid request payload"}`, http.StatusBadRequest)
+	if err := decodeJSON(w, r, 1<<20, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "Invalid request payload")
 		return
 	}
 
@@ -768,12 +754,7 @@ func (h *TaskHandler) CreateComment(w http.ResponseWriter, r *http.Request) {
 	unlock()
 
 	if r2Pub := h.effectiveR2Publisher(); r2Pub != nil && wsOwnerEmail != "" {
-		docSnap := doc
-		dispatchR2Job(h.effectiveR2Queue(), "doc:"+wsID+":"+docSnap.ID, func(ctx context.Context) error {
-			err := r2Pub.SyncWorkspaceDoc(ctx, wsOwnerEmail, wsID, docSnap.FolderID, docSnap.ID, docSnap)
-			logR2SyncErr("SyncWorkspaceDoc", wsID, docSnap.ID, err)
-			return err
-		})
+		dispatchDocR2Sync(h.effectiveR2Queue(), r2Pub, wsOwnerEmail, wsID, doc)
 	}
 
 	notifID := storage.CommentNotificationID(docID, blockID, commentID)
@@ -782,13 +763,9 @@ func (h *TaskHandler) CreateComment(w http.ResponseWriter, r *http.Request) {
 		notifItem, _ = idx.GetNotificationByID(notifID)
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]interface{}{
-		"code": 0,
-		"data": map[string]interface{}{
-			"comment":      commentObj,
-			"notification": notifItem,
-		},
+	writeOK(w, map[string]interface{}{
+		"comment":      commentObj,
+		"notification": notifItem,
 	})
 }
 
@@ -898,8 +875,8 @@ func (h *TaskHandler) CreatePublicBlockComment(w http.ResponseWriter, r *http.Re
 		Quote     string `json:"quote"`
 		GuestName string `json:"guestName"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
-		http.Error(w, `{"error":"Invalid request payload"}`, http.StatusBadRequest)
+	if err := decodeJSON(w, r, 64<<10, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "Invalid request payload")
 		return
 	}
 	content := strings.TrimSpace(req.Content)
@@ -1010,21 +987,12 @@ func (h *TaskHandler) CreatePublicBlockComment(w http.ResponseWriter, r *http.Re
 	unlock()
 
 	if r2Pub := h.effectiveR2Publisher(); r2Pub != nil && wsOwnerEmail != "" {
-		docSnap := doc
-		dispatchR2Job(h.effectiveR2Queue(), "doc:"+wsID+":"+docSnap.ID, func(ctx context.Context) error {
-			err := r2Pub.SyncWorkspaceDoc(ctx, wsOwnerEmail, wsID, docSnap.FolderID, docSnap.ID, docSnap)
-			logR2SyncErr("SyncWorkspaceDoc", wsID, docSnap.ID, err)
-			return err
-		})
+		dispatchDocR2Sync(h.effectiveR2Queue(), r2Pub, wsOwnerEmail, wsID, doc)
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]interface{}{
-		"code": 0,
-		"data": map[string]interface{}{
-			"comment":  commentObj,
-			"comments": nextComments,
-		},
+	writeOK(w, map[string]interface{}{
+		"comment":  commentObj,
+		"comments": nextComments,
 	})
 }
 
@@ -1061,8 +1029,8 @@ func (h *TaskHandler) TogglePublicBlockReaction(w http.ResponseWriter, r *http.R
 		Emoji  string `json:"emoji"`
 		Action string `json:"action"` // "add" | "remove" | "toggle"
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req); err != nil {
-		http.Error(w, `{"error":"Invalid request payload"}`, http.StatusBadRequest)
+	if err := decodeJSON(w, r, 16<<10, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "Invalid request payload")
 		return
 	}
 	emoji, ok := sanitizeBlockReactionEmoji(req.Emoji)
@@ -1178,21 +1146,12 @@ func (h *TaskHandler) TogglePublicBlockReaction(w http.ResponseWriter, r *http.R
 	unlock()
 
 	if r2Pub := h.effectiveR2Publisher(); r2Pub != nil && wsOwnerEmail != "" {
-		docSnap := doc
-		dispatchR2Job(h.effectiveR2Queue(), "doc:"+wsID+":"+docSnap.ID, func(ctx context.Context) error {
-			err := r2Pub.SyncWorkspaceDoc(ctx, wsOwnerEmail, wsID, docSnap.FolderID, docSnap.ID, docSnap)
-			logR2SyncErr("SyncWorkspaceDoc", wsID, docSnap.ID, err)
-			return err
-		})
+		dispatchDocR2Sync(h.effectiveR2Queue(), r2Pub, wsOwnerEmail, wsID, doc)
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]interface{}{
-		"code": 0,
-		"data": map[string]interface{}{
-			"emoji":     emoji,
-			"added":     added,
-			"reactions": reactions,
-		},
+	writeOK(w, map[string]interface{}{
+		"emoji":     emoji,
+		"added":     added,
+		"reactions": reactions,
 	})
 }

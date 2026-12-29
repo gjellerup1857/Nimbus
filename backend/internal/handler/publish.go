@@ -536,7 +536,7 @@ func (h *PublishHandler) PublishFolder(w http.ResponseWriter, r *http.Request) {
 }
 
 // PublicHTMLRenderVersion 標示靜態公開頁渲染模板版本；當渲染引擎升級時，啟動對帳會自動重渲染並更新舊版公開頁
-const PublicHTMLRenderVersion = "nraft-render-v2"
+const PublicHTMLRenderVersion = "nraft-render-v3"
 
 const publishSharedBlockStyles = `
     h1 { font-size: 2.2rem; margin-bottom: 24px; border-bottom: 2px solid #f1f5f9; padding-bottom: 12px; }
@@ -624,6 +624,7 @@ func RenderSingleHTML(doc model.Document) string {
 		body.WriteString(renderBlockWithContext(blk, labels[i], doc.DividerStyle))
 	}
 	coverHTML := renderDocCoverHTML(doc)
+	socialMetaHTML := renderPublishSocialMetaTags(doc)
 
 	return fmt.Sprintf(`<!DOCTYPE html>
 <html lang="zh-TW">
@@ -632,6 +633,7 @@ func RenderSingleHTML(doc model.Document) string {
   <title>%s - Nraft.do</title>
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="nraft-render-version" content="%s">
+%s
   <style>
     * { box-sizing: border-box; }
     body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", sans-serif; width: 100%%; max-width: 100%%; margin: 0; padding: 32px 48px; line-height: 1.75; color: #1e293b; background: #ffffff; }
@@ -645,7 +647,7 @@ func RenderSingleHTML(doc model.Document) string {
     <div>%s</div>
   </article>
 </body>
-</html>`, html.EscapeString(doc.Title), PublicHTMLRenderVersion, publishSharedBlockStyles, coverHTML, html.EscapeString(doc.Title), body.String())
+</html>`, html.EscapeString(doc.Title), PublicHTMLRenderVersion, socialMetaHTML, publishSharedBlockStyles, coverHTML, html.EscapeString(doc.Title), body.String())
 }
 
 // RenderSitePageHTML 將 Document 渲染為多頁微站 HTML 字串，確實運用 allDocs 產生完整側欄頁面導覽列
@@ -656,6 +658,7 @@ func RenderSitePageHTML(siteName string, currentDoc model.Document, allDocs []mo
 		body.WriteString(renderBlockWithContext(blk, labels[i], currentDoc.DividerStyle))
 	}
 	coverHTML := renderDocCoverHTML(currentDoc)
+	socialMetaHTML := renderPublishSocialMetaTags(currentDoc)
 
 	var navItems strings.Builder
 	for _, navDoc := range allDocs {
@@ -691,6 +694,7 @@ func RenderSitePageHTML(siteName string, currentDoc model.Document, allDocs []mo
   <title>%s | %s - Nraft.do</title>
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="nraft-render-version" content="%s">
+%s
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; width: 100%%; max-width: 100%%; min-height: 100vh; color: #1e293b; background: #ffffff; display: flex; }
@@ -718,7 +722,7 @@ func RenderSitePageHTML(siteName string, currentDoc model.Document, allDocs []mo
     <article>%s</article>
   </main>
 </body>
-</html>`, html.EscapeString(currentDoc.Title), html.EscapeString(siteName), PublicHTMLRenderVersion, publishSharedBlockStyles, html.EscapeString(siteName), navItems.String(), coverHTML, html.EscapeString(currentDoc.Title), body.String())
+</html>`, html.EscapeString(currentDoc.Title), html.EscapeString(siteName), PublicHTMLRenderVersion, socialMetaHTML, publishSharedBlockStyles, html.EscapeString(siteName), navItems.String(), coverHTML, html.EscapeString(currentDoc.Title), body.String())
 }
 
 func extractBlockIntMeta(meta map[string]interface{}, key string) (int, bool) {

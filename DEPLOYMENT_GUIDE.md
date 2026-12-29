@@ -39,14 +39,33 @@
 - `CF_R2_PUBLIC_URL`（或 `R2_PUBLIC_URL`）：`https://<你的 R2 Public Bucket 或自訂公開網域>`
 
 ### 3. 郵件寄送服務（選配，供邀請／通知使用）
-- `RESEND_API_KEY`：`<你的 Resend API Key>`
+
+後端支援以下兩種正式寄信模式，可透過 `MAIL_PROVIDER`（`smtp` / `resend` / 留空自動）控制路由，並支援 `MAIL_FROM` 全域覆寫寄件人：
+
+#### 模式 1：Gmail / 通用 SMTP（免自有網域推薦，方案 B）
+適合尚無自有發信網域的團隊，可直接使用 Gmail 搭配 Google 應用程式密碼（需先開啟 Google 帳號兩步驟驗證）或其他標準 SMTP 伺服器：
+- `MAIL_PROVIDER=smtp`（明確指定走 SMTP，避免殘留未驗證的 `RESEND_API_KEY` 造成多餘請求）
+- `SMTP_HOST=smtp.gmail.com`
+- `SMTP_PORT=587`（支援 STARTTLS `587` 或 Implicit TLS `465`）
+- `SMTP_USER=<你的 Gmail 信箱>`
+- `SMTP_PASS=<16 位 Google 應用程式密碼（不含空格）>`
+- `SMTP_FROM`（選填，例如 `Nraft.do 團隊 <你的Gmail>`；若未設定且 `SMTP_USER` 為合法信箱，後端將自動以 `Nraft.do 團隊 <SMTP_USER>` 作為寄件人）
+- `MAIL_FROM`（選填，全域寄件人覆寫，優先於 `SMTP_FROM`）
+
+#### 模式 2：Resend API（適合自有已驗證網域）
+適合已擁有自有網域並完成 DNS 驗證的正式環境：
+- `MAIL_PROVIDER=resend`（選填；留空時後端會依已設定的憑證自動判斷）
+- `RESEND_API_KEY=<你的 Resend API Key>`
+- `RESEND_FROM="Nraft.do 團隊 <invitations@你的已驗證網域>"`（或使用 `MAIL_FROM` / `SMTP_FROM`）
+
+> ⚠️ **Resend 發信網域提醒**：使用 Resend 寄信給外部收件人前，必須先在 https://resend.com/domains 完成發信網域 DNS（SPF/DKIM）驗證；未驗證網域時 Resend 會回傳 `403 validation_error`，而預設沙盒寄件人 `onboarding@resend.dev` 僅允許寄送到 Resend 帳號本人信箱。
 
 ---
 
 ## ☁️ 方案 A：使用 Fly.io 部署（搭配專案內 `fly.toml`）
 
 1. 安裝並登入 [Fly.io CLI (`flyctl`)](https://fly.io/docs/hands-on/install-flyctl/)。
-2. 透過 `flyctl secrets set` 注入敏感憑證（不留存於檔案中）：
+2. 透過 `flyctl secrets set` 注入基礎與 R2 敏感憑證（不留存於檔案中）：
    ```bash
    flyctl secrets set \
      JWT_SECRET="$(openssl rand -hex 32)" \
@@ -54,10 +73,31 @@
      CF_R2_ACCESS_KEY_ID="<你的 R2 Access Key ID>" \
      CF_R2_SECRET_ACCESS_KEY="<你的 R2 Secret Access Key>" \
      CF_R2_BUCKET_NAME="<你的 Bucket 名稱>" \
-     CF_R2_PUBLIC_URL="https://<你的公開網域>" \
-     RESEND_API_KEY="<選填：Resend API Key>"
+     CF_R2_PUBLIC_URL="https://<你的公開網域>"
    ```
-3. 部署應用程式：
+3. 依所選寄信模式設定郵件 Secrets（二選一）：
+   - **模式 1：切換或啟用 Gmail / 通用 SMTP（免自有網域推薦）**
+     ```bash
+     flyctl secrets set \
+       MAIL_PROVIDER="smtp" \
+       SMTP_HOST="smtp.gmail.com" \
+       SMTP_PORT="587" \
+       SMTP_USER="<你的 Gmail 信箱>" \
+       SMTP_PASS="<16 位 Google 應用程式密碼（不含空格）>" \
+       SMTP_FROM="Nraft.do 團隊 <你的 Gmail 信箱>"
+     ```
+     若先前曾設定過未驗證的 `RESEND_API_KEY`，建議一併移除以避免殘留憑證：
+     ```bash
+     flyctl secrets unset RESEND_API_KEY
+     ```
+   - **模式 2：使用 Resend API（自有已驗證網域）**
+     ```bash
+     flyctl secrets set \
+       MAIL_PROVIDER="resend" \
+       RESEND_API_KEY="<你的 Resend API Key>" \
+       RESEND_FROM="Nraft.do 團隊 <invitations@你的已驗證網域>"
+     ```
+4. 部署應用程式：
    ```bash
    flyctl deploy --remote-only
    ```
@@ -80,7 +120,7 @@
 - **縮放設定**：建議設定 `Max instances` 上限以控制成本。
 
 ### 步驟 4：透過「變數與密碼 (Variables & Secrets)」注入環境變數
-建議使用 **Google Secret Manager** 掛載敏感欄位（`JWT_SECRET`、`CF_R2_ACCESS_KEY_ID`、`CF_R2_SECRET_ACCESS_KEY`、`RESEND_API_KEY`），一般設定如 `PORT=8080` 可置於一般環境變數。
+建議使用 **Google Secret Manager** 掛載敏感欄位（`JWT_SECRET`、`CF_R2_ACCESS_KEY_ID`、`CF_R2_SECRET_ACCESS_KEY`、`RESEND_API_KEY`、`SMTP_PASS`），一般設定如 `PORT=8080` 可置於一般環境變數。
 
 ### 步驟 5：部署完成
 建置完成後即可取得 Cloud Run HTTPS 服務網址；日後建議透過平台 Secrets 管理進行金鑰輪換。

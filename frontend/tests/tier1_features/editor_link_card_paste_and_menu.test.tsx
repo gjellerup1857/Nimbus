@@ -329,7 +329,7 @@ describe('網頁連結卡片：貼上轉卡片、手打保留純文字與完整�
     (container.querySelector('[data-testid="link-menu-copy-block-link"]') as HTMLButtonElement).click();
     await waitNextTick();
     expect(clipboardWriteSpy).toHaveBeenLastCalledWith(
-      expect.stringContaining('#doc=doc-link-card-test&block=blk-link-1')
+      expect.stringContaining('/doc/doc-link-card-test#block=blk-link-1')
     );
 
     // 9. 在上方與下方插入區塊

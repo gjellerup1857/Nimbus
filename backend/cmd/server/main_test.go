@@ -15,6 +15,9 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/cors"
+	"nraft.do/backend/internal/handler"
+	"nraft.do/backend/internal/model"
+	"nraft.do/backend/internal/storage"
 )
 
 func TestBuildCORSOptions_ExposesAIHeaders(t *testing.T) {
@@ -367,6 +370,212 @@ func TestStaticFileHandler_DiscoveryCachingHiddenFilesAndSymlinkEscape(t *testin
 	h.ServeHTTP(spaRec, httptest.NewRequest(http.MethodGet, "/workspace/doc-123", nil))
 	if spaRec.Code != http.StatusOK || !strings.Contains(spaRec.Body.String(), "SPA SHELL") {
 		t.Errorf("SPA 客戶端路由應正常回傳 index.html，實際 code=%d", spaRec.Code)
+	}
+}
+
+func TestStaticFileHandler_DocPreviewMetaInjectionAndPrivacy(t *testing.T) {
+	staticDir := t.TempDir()
+	dataDir := t.TempDir()
+	wsID := "ws-ssr-og"
+	docsDir := filepath.Join(dataDir, "workspaces", wsID, "docs")
+	if err := os.MkdirAll(docsDir, 0755); err != nil {
+		t.Fatalf("建立測試文件目錄失敗: %v", err)
+	}
+
+	// 使用與真實 frontend/index.html 一致的多行 <meta> 結構
+	indexHTML := `<!DOCTYPE html>
+<html lang="zh-TW">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="description"
+      content="Nraft.do 預設描述"
+    />
+    <meta property="og:title" content="Nraft.do - 知識庫" />
+    <meta
+      property="og:description"
+      content="Nraft.do 預設 OG 描述"
+    />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary" />
+    <meta name="twitter:title" content="Nraft.do - 知識庫" />
+    <meta
+      name="twitter:description"
+      content="Nraft.do 預設 Twitter 描述"
+    />
+    <title>Nraft.do - 知識庫</title>
+  </head>
+  <body><div id="app"></div></body>
+</html>`
+	if err := os.WriteFile(filepath.Join(staticDir, "index.html"), []byte(indexHTML), 0644); err != nil {
+		t.Fatalf("寫入 index.html 失敗: %v", err)
+	}
+
+	writeDoc := func(d model.Document) {
+		t.Helper()
+		d.WorkspaceID = wsID
+		if err := storage.WriteJSONAtomic(filepath.Join(docsDir, d.ID+".json"), d); err != nil {
+			t.Fatalf("寫入測試文件 %s 失敗: %v", d.ID, err)
+		}
+	}
+
+	writeDoc(model.Document{
+		ID:                "doc-public-view",
+		Title:             "LINE 分享文件標題",
+		CollaborationMode: "link_view",
+		CoverImage:        "/api/v1/workspaces/" + wsID + "/attachments/att-private",
+		Blocks: []model.Block{
+			{ID: "b1", Type: "paragraph", Content: "**重點內容** 供 LINE 卡片顯示。"},
+		},
+	})
+	writeDoc(model.Document{
+		ID:                "doc-private-secret",
+		Title:             "機密內部計畫書-絕不可外洩",
+		CollaborationMode: "collaborators_edit",
+		IsPublic:          false,
+		Blocks: []model.Block{
+			{ID: "b1", Type: "paragraph", Content: "機密內容"},
+		},
+	})
+	writeDoc(model.Document{
+		ID:                "doc-deleted-public",
+		Title:             "已刪除的公開文件標題",
+		CollaborationMode: "link_view",
+		IsPublic:          true,
+		DeletedAt:         1735000000000,
+	})
+
+	docHandler := &handler.DocHandler{DataDir: dataDir}
+	h, closeFn, err := newStaticFileHandlerWithMeta(staticDir, docHandler.ResolvePublicDocPreviewMeta)
+	if err != nil {
+		t.Fatalf("建立 newStaticFileHandlerWithMeta 失敗: %v", err)
+	}
+	defer func() { _ = closeFn() }()
+
+	// 1. 公開文件 GET /doc/{id}：注入文件名稱與完整 OG 標籤，並維持 no-cache, must-revalidate
+	pubReq := httptest.NewRequest(http.MethodGet, "https://nraft.do/doc/doc-public-view", nil)
+	pubReq.Host = "nraft.do"
+	pubRec := httptest.NewRecorder()
+	h.ServeHTTP(pubRec, pubReq)
+
+	if pubRec.Code != http.StatusOK {
+		t.Fatalf("GET /doc/doc-public-view 預期 200，實際 %d", pubRec.Code)
+	}
+	if ct := pubRec.Header().Get("Content-Type"); ct != "text/html; charset=utf-8" {
+		t.Errorf("Content-Type 不符: %q", ct)
+	}
+	if cc := pubRec.Header().Get("Cache-Control"); cc != "no-cache, must-revalidate" {
+		t.Errorf("公開文件 Cache-Control 應為 no-cache, must-revalidate，實際: %q", cc)
+	}
+	if link := pubRec.Header().Get("Link"); link != `</.well-known/ard.json>; rel="ard"` {
+		t.Errorf("缺少 ARD Link 標頭，實際: %q", link)
+	}
+	body := pubRec.Body.String()
+	for _, want := range []string{
+		`<title>LINE 分享文件標題 - Nraft.do</title>`,
+		`<meta property="og:title" content="LINE 分享文件標題" />`,
+		`<meta property="og:description" content="重點內容 供 LINE 卡片顯示。" />`,
+		`<meta property="og:type" content="article" />`,
+		`<meta property="og:site_name" content="Nraft.do" />`,
+		`<meta property="og:url" content="https://nraft.do/doc/doc-public-view" />`,
+		`<meta property="og:image" content="https://nraft.do/logo.png" />`,
+		`<meta name="twitter:title" content="LINE 分享文件標題" />`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("公開文件 HTML 缺少預期標籤 %s\n實際輸出:\n%s", want, body)
+		}
+	}
+
+	// 2. 公開文件 HEAD /doc/{id}：應回傳 200 且 body 為空，並回報與 GET 相同的 Content-Length
+	headReq := httptest.NewRequest(http.MethodHead, "https://nraft.do/doc/doc-public-view", nil)
+	headReq.Host = "nraft.do"
+	headRec := httptest.NewRecorder()
+	h.ServeHTTP(headRec, headReq)
+	if headRec.Code != http.StatusOK {
+		t.Fatalf("HEAD /doc/doc-public-view 預期 200，實際 %d", headRec.Code)
+	}
+	if headRec.Body.Len() != 0 {
+		t.Errorf("HEAD 回應 body 應為空，實際長度 %d", headRec.Body.Len())
+	}
+	if headRec.Header().Get("Content-Length") == "" {
+		t.Errorf("HEAD 回應缺少 Content-Length")
+	}
+
+	// 3. 公開文件透過 /share/{id} 與 /?doc={id} 亦正常注入
+	for _, pathURL := range []string{
+		"https://nraft.do/share/doc-public-view",
+		"https://nraft.do/?doc=doc-public-view",
+	} {
+		req := httptest.NewRequest(http.MethodGet, pathURL, nil)
+		req.Host = "nraft.do"
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `<meta property="og:title" content="LINE 分享文件標題" />`) {
+			t.Errorf("%s 應注入公開文件 og:title，實際 code=%d", pathURL, rec.Code)
+		}
+	}
+
+	// 4. 私有文件、已刪除文件、不存在文件：回傳預設 index.html，絕不洩漏標題，且 Cache-Control: no-store
+	for _, tc := range []struct {
+		url           string
+		forbiddenText string
+	}{
+		{"https://nraft.do/doc/doc-private-secret", "機密內部計畫書-絕不可外洩"},
+		{"https://nraft.do/?doc=doc-private-secret", "機密內部計畫書-絕不可外洩"},
+		{"https://nraft.do/doc/doc-deleted-public", "已刪除的公開文件標題"},
+		{"https://nraft.do/doc/doc-missing-404", "LINE 分享文件標題"},
+	} {
+		req := httptest.NewRequest(http.MethodGet, tc.url, nil)
+		req.Host = "nraft.do"
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Errorf("%s 預期 200（SPA index.html），實際 %d", tc.url, rec.Code)
+		}
+		if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
+			t.Errorf("%s Cache-Control 應為 no-store，實際 %q", tc.url, cc)
+		}
+		gotBody := rec.Body.String()
+		if !strings.Contains(gotBody, `<title>Nraft.do - 知識庫</title>`) {
+			t.Errorf("%s 應回傳預設標題 'Nraft.do - 知識庫'", tc.url)
+		}
+		if strings.Contains(gotBody, tc.forbiddenText) {
+			t.Fatalf("嚴重隱私外洩：%s 回應竟包含 %q", tc.url, tc.forbiddenText)
+		}
+	}
+
+	// 5. 文件改名（UpdatedAt 更新）但 index.html 檔案時間未變時，帶 If-Modified-Since: index.html ModTime 必回 200 與最新標題而非誤回 304
+	indexPath := filepath.Join(staticDir, "index.html")
+	indexOldModTime := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	if err := os.Chtimes(indexPath, indexOldModTime, indexOldModTime); err != nil {
+		t.Fatalf("設定 index.html 時間失敗: %v", err)
+	}
+	renamedUpdatedAt := indexOldModTime.Add(2 * time.Hour)
+	writeDoc(model.Document{
+		ID:                "doc-public-view",
+		Title:             "改名後的最新文件標題",
+		CollaborationMode: "link_view",
+		UpdatedAt:         renamedUpdatedAt.UnixMilli(),
+		Blocks: []model.Block{
+			{ID: "b1", Type: "paragraph", Content: "更新後的預覽摘要"},
+		},
+	})
+
+	imsReq := httptest.NewRequest(http.MethodGet, "https://nraft.do/doc/doc-public-view", nil)
+	imsReq.Host = "nraft.do"
+	imsReq.Header.Set("If-Modified-Since", indexOldModTime.UTC().Format(http.TimeFormat))
+	imsRec := httptest.NewRecorder()
+	h.ServeHTTP(imsRec, imsReq)
+
+	if imsRec.Code != http.StatusOK {
+		t.Fatalf("文件改名後帶舊 index.html If-Modified-Since 應回傳 200 OK（絕不可誤回 304），實際 %d", imsRec.Code)
+	}
+	if !strings.Contains(imsRec.Body.String(), `<meta property="og:title" content="改名後的最新文件標題" />`) {
+		t.Errorf("200 回應應包含改名後的最新標題，實際:\n%s", imsRec.Body.String())
+	}
+	if gotLM := imsRec.Header().Get("Last-Modified"); gotLM != renamedUpdatedAt.UTC().Format(http.TimeFormat) {
+		t.Errorf("Last-Modified 應反映較新的文件 UpdatedAt (%q)，實際: %q", renamedUpdatedAt.UTC().Format(http.TimeFormat), gotLM)
 	}
 }
 

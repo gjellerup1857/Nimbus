@@ -1,4 +1,5 @@
 import { Document, WorkspaceMeta, GraphData, MindmapNode, DocSummary, Folder, WorkspaceSettings, WorkspaceItem, WorkspaceMember, SharedDocItem, AIModelOption, AIConversation, InstalledPluginState, CustomPluginManifest, PluginEntitlementStatus, Block, UnifiedTaskItem, UnifiedTaskCounts, UnifiedTaskStatus, NotificationItem, ReminderItem, BlockCommentItem, LinkPreviewData, DeleteWorkspaceResponse } from '../types';
+import { isDocRouteLocation } from '../utils/docRoute';
 
 const API_BASE = '/api/v1';
 
@@ -163,11 +164,11 @@ export class ApiService {
   }
 
   public static async getDoc(workspaceId: string, docId: string): Promise<{ document: Document; backlinks: DocSummary[]; role?: 'owner' | 'editor' | 'viewer' }> {
-    const hasDocHash = typeof window !== 'undefined' && window.location.hash.includes('#doc=');
+    const preserveDocHashOn401 = typeof window !== 'undefined' && isDocRouteLocation(window.location);
     const json = await this.requestJSON<{ data: { document: Document; backlinks: DocSummary[]; role?: 'owner' | 'editor' | 'viewer' } }>(
       `${API_BASE}/workspaces/${workspaceId}/docs/${docId}`,
       { headers: this.getHeaders() },
-      { fallbackMsg: '無法讀取文件內容', preserveDocHashOn401: hasDocHash }
+      { fallbackMsg: '無法讀取文件內容', preserveDocHashOn401 }
     );
     return json.data;
   }

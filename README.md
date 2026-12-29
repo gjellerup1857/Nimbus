@@ -1,6 +1,6 @@
 # Nraft.do — 輕量極速、免外部資料庫的 AI 原生協作知識庫平台
 
-> **Lightweight, database-free collaborative workspace & block-based knowledge base built with Go 1.26 and Preact 10 (13 MB container image)** — POSIX atomic file storage + lock-free `UserCache`/`MetaCache` + embedded pure-Go SQLite FTS5 self-healing index + Cloudflare R2 write-behind backup + D3 knowledge graph/mindmap + unified Kanban tasks/calendar + resilient BYOK/OpenRouter AI assistant + MCP Server (`/api/v1/mcp`), ARD v0.91, `llms.txt` & WebMCP + Lighthouse 5×100.
+> **Lightweight, database-free collaborative workspace & block-based knowledge base built with Go 1.26 and Preact 10 (13 MB container image)** — POSIX atomic file storage + lock-free `UserCache`/`MetaCache` + embedded pure-Go SQLite FTS5 self-healing index + Cloudflare R2 write-behind backup + dynamic Open Graph `/doc/{id}` link previews + SMTP/Resend Magic Link invites + D3 knowledge graph/mindmap + unified Kanban tasks/calendar + resilient BYOK/OpenRouter AI assistant + MCP Server (`/api/v1/mcp`), ARD v0.91, `llms.txt` & WebMCP + Lighthouse 5×100.
 >
 > **免維護外部資料庫、單機 256MB RAM（13 MB Docker 映像檔）即可 24 小時穩定自託管的現代區塊知識庫與協作工作區**——結合零鎖快取、SQLite FTS5 全文索引、極致拆包首屏、企業級安全防禦與 Agentic Web（MCP / ARD / `llms.txt` / WebMCP）原生支援。
 
@@ -34,7 +34,10 @@
   - **標準 MCP Server（`/api/v1/mcp`）**：透過 JSON-RPC 2.0 讓外部 AI 編碼代理與桌面客戶端安全檢索與讀寫知識庫。
   - **完整 Agentic Browsing 支援**：提供合規 [`/llms.txt`](frontend/public/llms.txt)、通過 ARD v0.91 零錯誤驗證的 [`/.well-known/ard.json`](frontend/public/.well-known/ard.json)（同步掛載 `/.well-known/ai-catalog.json` 與 MCP Server Card）、Schema.org JSON-LD 與漸進式 **WebMCP**（`navigator.modelContext`）。
 - **插件架構與沙箱擴充**：內建 10+ 官方精選插件與獨立沙箱 **職涯資產庫（Career Asset Vault）**（獨立 `vault.sqlite` + FTS5 + 零幻覺履歷編譯與 ATS 列印，未啟用首屏 0 KB 載入）。
-- **一鍵靜態站點發布**：將單篇筆記或資料夾編譯為零外連 CDN、純內聯 CSS 的獨立靜態 HTML，支援本機安全公開路由（`os.OpenRoot`）與 Cloudflare R2 全球分發。
+- **一鍵靜態站點發布與動態 Open Graph 社群預覽**：
+  - 全站分享連結與瀏覽器文件網址統一採標準路徑 `/doc/{id}`（含區塊錨點 `/doc/{id}#block={blockId}`，並 100% 向後相容舊 `/#doc=` 與 `/#/share/` 連結）；後端為公開／連結分享文件即時注入 `<title>`、Open Graph（`og:title` / `og:description` / `og:url` / `og:image`）與 Twitter Card 標籤（並以 `doc.UpdatedAt` 防止改名後誤中 `304`），分享至 LINE / Slack / Discord 即刻顯示文件名稱與純文字摘要；私有與已刪除文件嚴格隱藏標題並回傳 `Cache-Control: no-store`。
+  - 單篇筆記或資料夾可一鍵編譯為零外連 CDN、純內聯 CSS 且內建 OG / Twitter 標籤的獨立靜態 HTML（`nraft-render-v3`），支援本機安全公開路由（`os.OpenRoot`）與 Cloudflare R2 全球分發。
+- **多租戶工作區 Magic Link 郵件邀請（SMTP / Resend 雙通道）**：支援 `MAIL_PROVIDER` 路由（Gmail / 通用 SMTP STARTTLS 587 / TLS 465 與 Resend REST API 自動備援）、RFC 2047 寄件人編碼與 `SMTP_USER` 自動推導、無吞錯真實診斷日誌，以及前端寄信失敗雙主題警告回饋與一鍵複製 Magic Link。
 - **多端 RWD 與雙主題**：淺色（`only light` 鎖定防行動瀏覽器強制反黑）／深色雙主題、6 組強調色與五斷點響應式介面，外移 [`theme-init.js`](frontend/public/theme-init.js) 達成零閃爍並相容嚴格 CSP。
 
 ---

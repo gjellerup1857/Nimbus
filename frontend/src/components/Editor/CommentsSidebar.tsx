@@ -18,6 +18,7 @@ import { currentUser, token } from '../../state/auth';
 import { ApiService } from '../../services/api';
 import { pushLocalCommentNotification } from '../../state/notifications';
 import { copyTextWithFallback, stripInlineMarkdown } from '../../utils/inlineMarkdown';
+import { buildDocShareUrl } from '../../utils/docRoute';
 import {
   getOrCreateGuestDisplayName,
   pickAuthorAvatarColor,
@@ -327,11 +328,11 @@ export function CommentsSidebar({
 
   const handleCopyLink = (thread: SidebarCommentThread) => {
     setOpenMenuKey(null);
-    const base =
+    const origin =
       typeof window !== 'undefined' && window.location
-        ? `${window.location.origin}${window.location.pathname}`
+        ? window.location.origin
         : '';
-    const link = `${base}#doc=${encodeURIComponent(thread.docId)}&block=${encodeURIComponent(thread.blockId)}`;
+    const link = buildDocShareUrl(origin, thread.docId, thread.blockId);
     void copyTextWithFallback(link).then((ok) => {
       toastMessage.value = {
         text: ok ? '已複製評論區塊連結' : '複製連結失敗，請手動複製',

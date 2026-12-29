@@ -2,6 +2,7 @@ import { h, render } from 'preact';
 import { lazy, Suspense } from 'preact/compat';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { useEscapeKey } from './hooks/useEscapeKey';
+import { isDocRouteLocation } from './utils/docRoute';
 import './styles/auth-shell.scss';
 
 const GOOGLE_GSI_SCRIPT_SRC = 'https://accounts.google.com/gsi/client';
@@ -30,7 +31,7 @@ function needsFullAppRoute(): boolean {
   ) {
     return true;
   }
-  if (hash.startsWith('#/share/') || /#doc=([a-zA-Z0-9\-_]+)/.test(hash)) {
+  if (isDocRouteLocation(window.location)) {
     return true;
   }
   if (hash.startsWith('#/invite/')) return true;

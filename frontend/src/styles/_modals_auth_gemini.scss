@@ -2700,6 +2700,16 @@ body .nraft-settings-layout,
         color: var(--gm-on-surface-muted);
       }
 
+      &__notice {
+        font-size: 0.76rem;
+        line-height: 1.45;
+        color: var(--gm-on-surface);
+        background: color-mix(in oklab, var(--gm-warning-container) 38%, var(--gm-surface-canvas));
+        border: 1px solid color-mix(in oklab, var(--gm-warning) 24%, var(--gm-outline-variant));
+        border-radius: var(--gm-radius-sm, 8px);
+        padding: 7px 10px;
+      }
+
       &__row {
         display: flex;
         align-items: center;
@@ -2736,6 +2746,20 @@ body .nraft-settings-layout,
 
         &:hover {
           opacity: 0.92;
+        }
+      }
+
+      &--warning {
+        background: color-mix(in oklab, var(--gm-warning-container) 55%, var(--gm-surface-container-low));
+        border-color: color-mix(in oklab, var(--gm-warning) 36%, var(--gm-outline-variant));
+
+        .ws-magic-link-card__status {
+          color: var(--gm-warning);
+        }
+
+        .ws-magic-link-card__copy-btn {
+          background: var(--gm-warning);
+          color: var(--gm-on-warning);
         }
       }
     }

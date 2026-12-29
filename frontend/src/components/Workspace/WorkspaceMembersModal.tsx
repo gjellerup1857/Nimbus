@@ -4,6 +4,7 @@ import { ApiService } from '../../services/api';
 import { toastMessage } from '../../state/ui';
 import { WorkspaceMember, WorkspaceItem } from '../../types';
 import {
+  AlertTriangleIcon,
   CheckCircleIcon,
   CheckIcon,
   CloseIcon,
@@ -30,7 +31,12 @@ export function WorkspaceMembersModal({
   const [role, setRole] = useState<'editor' | 'viewer'>('editor');
   const [isLoading, setIsLoading] = useState(false);
   const [isInviting, setIsInviting] = useState(false);
-  const [lastMagicLink, setLastMagicLink] = useState<{ link: string; email: string; sent: boolean } | null>(null);
+  const [lastMagicLink, setLastMagicLink] = useState<{
+    link: string;
+    email: string;
+    sent: boolean;
+    error?: string;
+  } | null>(null);
   const [copiedLink, setCopiedLink] = useState(false);
   const [confirmRemoveEmail, setConfirmRemoveEmail] = useState<string | null>(null);
   const [removingEmail, setRemovingEmail] = useState<string | null>(null);
@@ -86,17 +92,30 @@ export function WorkspaceMembersModal({
       if (onMembersUpdated) onMembersUpdated(res.members);
 
       if (res.magicLink) {
+        setCopiedLink(false);
         setLastMagicLink({
           link: res.magicLink,
           email: inviteEmail,
           sent: !!res.emailSent,
+          error: res.error,
         });
       }
 
       if (res.emailSent) {
         toastMessage.value = { text: `邀請信件已成功寄送至 ${inviteEmail}！` };
       } else {
-        toastMessage.value = { text: '邀請已建立！Magic Link 連結已備妥。' };
+        const mailError = res.error?.trim();
+        if (mailError) {
+          toastMessage.value = {
+            text: mailError.includes('邀請郵件')
+              ? `邀請已建立：${mailError}`
+              : `邀請已建立，但${mailError}`,
+          };
+        } else {
+          toastMessage.value = {
+            text: '邀請已建立，但郵件未寄出，請直接複製 Magic Link 提供給受邀者。',
+          };
+        }
       }
     } catch (err: any) {
       toastMessage.value = { text: `邀請失敗: ${err.message || '請稍後再試'}` };
@@ -195,22 +214,37 @@ export function WorkspaceMembersModal({
 
           {/* 若剛生成 Magic Link，展示雙主題快捷複製卡片 */}
           {lastMagicLink && (
-            <div class="ws-magic-link-card" data-testid="ws-magic-link-card">
+            <div
+              class={`ws-magic-link-card ${
+                lastMagicLink.sent ? 'ws-magic-link-card--sent' : 'ws-magic-link-card--warning'
+              }`}
+              data-testid="ws-magic-link-card"
+              data-email-sent={lastMagicLink.sent ? 'true' : 'false'}
+            >
               <div class="ws-magic-link-card__header">
                 <span class="ws-magic-link-card__status">
-                  <CheckCircleIcon size={15} />
-                  <span>{lastMagicLink.sent ? '已寄出電子郵件邀請' : '專屬 Magic Link 邀請函已就緒'}</span>
+                  {lastMagicLink.sent ? <CheckCircleIcon size={15} /> : <AlertTriangleIcon size={15} />}
+                  <span>
+                    {lastMagicLink.sent ? '已寄出電子郵件邀請' : '邀請已建立，但邀請信未寄出'}
+                  </span>
                 </span>
                 <span class="ws-magic-link-card__recipient">
                   受邀者：{lastMagicLink.email}
                 </span>
               </div>
+              {!lastMagicLink.sent && (
+                <div class="ws-magic-link-card__notice" role="alert">
+                  {lastMagicLink.error?.trim() ||
+                    '郵件外送服務尚未設定或寄送失敗，請直接複製下方 Magic Link 手動傳送給受邀者。'}
+                </div>
+              )}
               <div class="ws-magic-link-card__row">
                 <input
                   type="text"
                   readOnly
                   value={lastMagicLink.link}
                   class="ws-magic-link-card__input"
+                  aria-label="Magic Link 邀請連結"
                   onClick={(e) => (e.target as HTMLInputElement).select()}
                 />
                 <button

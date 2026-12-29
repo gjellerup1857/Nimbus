@@ -29,7 +29,7 @@ describe('區塊連結精準定位、左側浮動切換器置中、4 種分隔�
     currentUser.value = { id: 'u-1', email: 'test@nraft.do', name: 'Tester' } as any;
     currentDoc.value = null;
     pendingJumpBlockId.value = null;
-    window.location.hash = '';
+    window.history.replaceState(null, '', '/');
     workspaceMeta.value = {
       workspaceId: 'ws-feature-test',
       name: 'Feature WS',
@@ -48,10 +48,10 @@ describe('區塊連結精準定位、左側浮動切換器置中、4 種分隔�
     pendingJumpBlockId.value = null;
     token.value = null;
     isSharedDocView.value = false;
-    window.location.hash = '';
+    window.history.replaceState(null, '', '/');
   });
 
-  it('TC-BLK-LINK-01: 透過右鍵「複製區塊連結」產生 #doc=...&block=...，且開啟該網址時保留錨點、選中並高亮定位至目標區塊', async () => {
+  it('TC-BLK-LINK-01: 舊格式區塊連結 #doc=...&block=... 進入時升級為 /doc/{id}#block=... 並保留錨點、選中並高亮定位至目標區塊', async () => {
     const targetDoc: Document = createMockDocument({
       id: 'doc-ef614ae3',
       workspaceId: 'ws-feature-test',
@@ -100,8 +100,9 @@ describe('區塊連結精準定位、左側浮動切換器置中、4 種分隔�
     unmountFn = unmount;
     await flushAsync(140);
 
-    // 網址必須保留 &block=blk-target-v2，絕不被 loadDoc 洗成 #doc=doc-ef614ae3
-    expect(window.location.hash).toBe('#doc=doc-ef614ae3&block=blk-target-v2');
+    // 網址必須升級為標準路徑並保留 #block=blk-target-v2，絕不被 loadDoc 洗掉區塊錨點
+    expect(window.location.pathname).toBe('/doc/doc-ef614ae3');
+    expect(window.location.hash).toBe('#block=blk-target-v2');
     expect(activeView.value).toBe('editor');
 
     const targetRow = container.querySelector('#block-blk-target-v2') as HTMLElement | null;
@@ -110,14 +111,23 @@ describe('區塊連結精準定位、左側浮動切換器置中、4 種分隔�
     expect(targetRow?.classList.contains('nraft-block-row--jump-highlight')).toBe(true);
     expect(scrollIntoViewMock).toHaveBeenCalled();
 
-    // 2. 同文件內透過 hashchange 切換至另一個區塊錨點（無需重載文件，直接定位）
-    window.location.hash = '#doc=doc-ef614ae3&block=blk-intro';
+    // 2. 同文件內透過 hashchange 切換至另一個區塊錨點（新 #block=... 格式，無需重載文件直接定位）
+    window.location.hash = '#block=blk-intro';
     window.dispatchEvent(new Event('hashchange'));
     await flushAsync(80);
 
     const introRow = container.querySelector('#block-blk-intro') as HTMLElement | null;
     expect(introRow?.classList.contains('nraft-block-row--active')).toBe(true);
     expect(introRow?.classList.contains('nraft-block-row--jump-highlight')).toBe(true);
+
+    // 3. 同文件內以舊 #doc=...&block=... 格式觸發 hashchange 仍 100% 向後相容定位
+    window.location.hash = '#doc=doc-ef614ae3&block=blk-mid-1';
+    window.dispatchEvent(new Event('hashchange'));
+    await flushAsync(80);
+
+    const midRow = container.querySelector('#block-blk-mid-1') as HTMLElement | null;
+    expect(midRow?.classList.contains('nraft-block-row--active')).toBe(true);
+    expect(midRow?.classList.contains('nraft-block-row--jump-highlight')).toBe(true);
   });
 
   it('TC-INSERT-DIV-PB-02: 右側「插入」分頁提供 4 種分隔線樣式與分頁符號，點擊皆可插入並落盤持久化且正確匯出 Word 分頁', async () => {

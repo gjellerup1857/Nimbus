@@ -1,6 +1,7 @@
 import { signal } from '@preact/signals';
 import { User } from '../types';
 import { LocalDocStore } from '../services/idb';
+import { isDocPathname, stripDocPathnameToRoot } from '../utils/docRoute';
 import {
   workspaceMeta,
   currentDoc,
@@ -160,12 +161,14 @@ export function setAuthSession(newToken: string, user: User, wsId: string) {
       // ignore storage errors
     }
 
-    // 已登入狀態切換至不同工作區時清除殘留的舊空間 #doc= / #folder= Hash
+    // 已登入狀態切換至不同工作區時清除殘留的舊空間 /doc/... 路徑與 #doc= / #folder= Hash
     if (typeof window !== 'undefined' && prevToken && isWorkspaceChanged) {
       const hash = window.location.hash || '';
-      if (hash.startsWith('#doc=') || hash.startsWith('#folder=')) {
+      const hasDocPath = isDocPathname(window.location.pathname);
+      if (hasDocPath || hash.startsWith('#doc=') || hash.startsWith('#folder=')) {
+        const cleanUrl = `${stripDocPathnameToRoot(window.location.pathname)}${window.location.search}`;
         try {
-          window.history.replaceState(null, '', window.location.pathname + window.location.search);
+          window.history.replaceState(null, '', cleanUrl);
         } catch {
           window.location.hash = '';
         }
@@ -191,12 +194,14 @@ export interface ClearAuthOptions {
 }
 
 export function clearAuthSession(options?: ClearAuthOptions) {
-  // 1. 先清除網址列殘留的 #doc=... / #folder=... / #view=... Hash，
+  // 1. 先清除網址列殘留的 /doc/... 路徑與 #doc=... / #folder=... / #view=... Hash，
   //    避免 token 清為 null 觸發 app.tsx useEffect(handleHashRoute) 時誤當成未登入訪客載入公開分享文檔頁
   if (typeof window !== 'undefined' && !options?.preserveDocHash) {
-    if (window.location.hash) {
+    const hasDocPath = isDocPathname(window.location.pathname);
+    if (window.location.hash || hasDocPath) {
+      const cleanUrl = `${stripDocPathnameToRoot(window.location.pathname)}${window.location.search}`;
       try {
-        window.history.replaceState(null, '', window.location.pathname + window.location.search);
+        window.history.replaceState(null, '', cleanUrl);
       } catch {
         window.location.hash = '';
       }

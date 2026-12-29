@@ -61,6 +61,13 @@ import {
   syncBrowserDocumentTitle,
 } from './utils/documentTitle';
 import {
+  buildDocSharePath,
+  buildDocShareUrl,
+  isDocPathname,
+  parseDocRoute,
+  stripDocPathnameToRoot,
+} from './utils/docRoute';
+import {
   ActiveView,
   activeView,
   activePluginId,
@@ -231,7 +238,13 @@ export function App() {
     }
     if (typeof window !== 'undefined') {
       if (window.location.hash === '#view=settings') {
-        window.location.hash = fallbackView === 'explorer' ? '' : `#view=${fallbackView}`;
+        const nextHash = fallbackView === 'explorer' ? '' : `#view=${fallbackView}`;
+        const nextUrl = `${stripDocPathnameToRoot(window.location.pathname)}${window.location.search}${nextHash}`;
+        try {
+          window.history.replaceState(null, '', nextUrl);
+        } catch {
+          window.location.hash = nextHash;
+        }
       }
       if (localStorage.getItem('nraft_last_view') === 'settings') {
         localStorage.setItem('nraft_last_view', fallbackView);
@@ -1059,9 +1072,15 @@ export function App() {
     activeTabId.value = 'tab-all';
     sidebarCollapsed.value = isTabletDown.value;
     if (typeof window !== 'undefined') {
-      if (window.location.hash.startsWith('#doc=') || window.location.hash.startsWith('#/share/')) {
+      const hasDocPath = isDocPathname(window.location.pathname);
+      if (
+        hasDocPath ||
+        window.location.hash.startsWith('#doc=') ||
+        window.location.hash.startsWith('#/share/')
+      ) {
+        const cleanUrl = `${stripDocPathnameToRoot(window.location.pathname)}${window.location.search}`;
         try {
-          window.history.replaceState(null, '', window.location.pathname + window.location.search);
+          window.history.replaceState(null, '', cleanUrl);
         } catch {
           window.location.hash = '';
         }
@@ -1071,31 +1090,13 @@ export function App() {
     }
   };
 
-  const parseDocHashRoute = (hash: string): { docId: string; blockId?: string } | null => {
-    if (!hash) return null;
-    const shareMatch = hash.match(/^#\/share\/([a-zA-Z0-9\-_]+)/);
-    const docMatch = shareMatch || hash.match(/#doc=([a-zA-Z0-9\-_]+)/);
-    if (!docMatch || !docMatch[1]) return null;
-    const blockMatch = hash.match(/(?:&|\?)block=([^&#]+)/);
-    let blockId: string | undefined;
-    if (blockMatch && blockMatch[1]) {
-      try {
-        const decoded = decodeURIComponent(blockMatch[1]).trim();
-        if (/^[a-zA-Z0-9\-_]+$/.test(decoded)) {
-          blockId = decoded;
-        }
-      } catch {
-        // 忽略非法 URL 編碼
-      }
-    }
-    return { docId: docMatch[1], blockId };
-  };
-
   const updateLocationHash = (nextHash: string, historyMode: 'push' | 'replace' = 'push') => {
     if (typeof window === 'undefined') return;
     const normalized = nextHash ? (nextHash.startsWith('#') ? nextHash : `#${nextHash}`) : '';
-    if ((window.location.hash || '') === normalized) return;
-    const nextUrl = `${window.location.pathname}${window.location.search}${normalized}`;
+    const basePathname = stripDocPathnameToRoot(window.location.pathname);
+    const nextUrl = `${basePathname}${window.location.search}${normalized}`;
+    const currentUrl = `${window.location.pathname}${window.location.search}${window.location.hash || ''}`;
+    if (currentUrl === nextUrl) return;
     try {
       if (historyMode === 'push') {
         window.history.pushState(null, '', nextUrl);
@@ -1151,21 +1152,48 @@ export function App() {
     historyMode: 'push' | 'replace' = 'push'
   ) => {
     if (typeof window === 'undefined') return;
-    const currentParsed = parseDocHashRoute(window.location.hash || '');
+    const currentParsed = parseDocRoute(window.location);
     const isSameDoc = Boolean(currentParsed && currentParsed.docId === docId);
     const effectiveBlockId =
       preserveBlockId ||
       (isSameDoc ? currentParsed?.blockId : undefined);
-    const nextHash = effectiveBlockId ? `#doc=${docId}&block=${encodeURIComponent(effectiveBlockId)}` : `#doc=${docId}`;
+
+    let cleanedSearch = '';
+    if (window.location.search) {
+      try {
+        const params = new URLSearchParams(window.location.search);
+        params.delete('doc');
+        params.delete('block');
+        const nextSearchStr = params.toString();
+        cleanedSearch = nextSearchStr ? `?${nextSearchStr}` : '';
+      } catch {
+        cleanedSearch = window.location.search;
+      }
+    }
+
+    const blockHash = effectiveBlockId ? `#block=${encodeURIComponent(effectiveBlockId)}` : '';
+    const nextUrl = cleanedSearch
+      ? `${buildDocSharePath(docId)}${cleanedSearch}${blockHash}`
+      : buildDocSharePath(docId, effectiveBlockId);
+    const currentUrl = `${window.location.pathname}${window.location.search}${window.location.hash || ''}`;
+    if (currentUrl === nextUrl) return;
+
     const effectiveMode: 'push' | 'replace' = isSameDoc ? 'replace' : historyMode;
-    updateLocationHash(nextHash, effectiveMode);
+    try {
+      if (effectiveMode === 'push') {
+        window.history.pushState(null, '', nextUrl);
+      } else {
+        window.history.replaceState(null, '', nextUrl);
+      }
+    } catch {
+      window.location.hash = blockHash;
+    }
   };
 
   const handleHashRoute = async (routeOpts?: { fromHistory?: boolean }) => {
     if (typeof window === 'undefined') return;
     const fromHistory = Boolean(routeOpts?.fromHistory);
     const hash = window.location.hash;
-    const parsedDocHash = parseDocHashRoute(hash);
     const folderMatch = hash ? hash.match(/#folder=([a-zA-Z0-9\-_]+)/) : null;
     const viewMatch = hash ? hash.match(/#view=([a-zA-Z0-9\-_]+)/) : null;
 
@@ -1176,6 +1204,9 @@ export function App() {
         return;
       }
       if (['tasks', 'calendar', 'shared', 'graph', 'mindmap', 'explorer'].includes(v)) {
+        if (isDocPathname(window.location.pathname)) {
+          updateLocationHash(`#view=${v}`, 'replace');
+        }
         if (fromHistory && activeView.value === v && !isSharedDocView.value) {
           return;
         }
@@ -1196,6 +1227,9 @@ export function App() {
 
     if (folderMatch && folderMatch[1]) {
       const targetFolderId = folderMatch[1];
+      if (isDocPathname(window.location.pathname)) {
+        updateLocationHash(`#folder=${targetFolderId}`, 'replace');
+      }
       if (
         fromHistory &&
         activeView.value === 'explorer' &&
@@ -1221,7 +1255,9 @@ export function App() {
       return;
     }
 
-    if (!parsedDocHash) {
+    const parsedDocRoute = parseDocRoute(window.location);
+
+    if (!parsedDocRoute) {
       clearBreadcrumbNavTarget();
       docBreadcrumbs.value = [];
       if (isSharedDocView.value) {
@@ -1244,7 +1280,7 @@ export function App() {
       return;
     }
 
-    const { docId: targetDocId, blockId: targetBlockId } = parsedDocHash;
+    const { docId: targetDocId, blockId: targetBlockId } = parsedDocRoute;
 
     if (fromHistory && !targetBlockId && currentDoc.value?.id === targetDocId && activeView.value === 'editor') {
       return;
@@ -1275,13 +1311,14 @@ export function App() {
       if (pubReqSeq !== loadDocSeqRef.current) {
         return;
       }
-      const latestHash = typeof window !== 'undefined' ? window.location.hash : '';
-      if (!latestHash.includes(`#doc=${targetDocId}`) && !latestHash.startsWith(`#/share/${targetDocId}`)) {
+      const latestRoute = typeof window !== 'undefined' ? parseDocRoute(window.location) : null;
+      if (latestRoute?.docId !== targetDocId) {
         return;
       }
       if (publicData && publicData.document) {
         const preserveBreadcrumbs = consumeBreadcrumbNavTarget(targetDocId);
         applySharedDocPayload(publicData, preserveBreadcrumbs);
+        syncDocLocationHash(targetDocId, targetBlockId, 'replace');
         if (targetBlockId) {
           requestJumpToBlock(targetDocId, targetBlockId);
         }
@@ -1381,15 +1418,21 @@ export function App() {
       mindmapData.value = mMap;
 
       const hash = typeof window !== 'undefined' ? window.location.hash : '';
-      const parsedDocHash = parseDocHashRoute(hash);
       const folderMatch = hash ? hash.match(/#folder=([a-zA-Z0-9\-_]+)/) : null;
       const viewMatch = hash ? hash.match(/#view=([a-zA-Z0-9\-_]+)/) : null;
+      const parsedDocRoute =
+        !folderMatch && !viewMatch && typeof window !== 'undefined'
+          ? parseDocRoute(window.location)
+          : null;
 
-      if (parsedDocHash) {
-        if (parsedDocHash.blockId) {
-          requestJumpToBlock(parsedDocHash.docId, parsedDocHash.blockId);
+      if (parsedDocRoute) {
+        if (parsedDocRoute.blockId) {
+          requestJumpToBlock(parsedDocRoute.docId, parsedDocRoute.blockId);
         }
-        await loadDoc(parsedDocHash.docId, true, { preserveBlockId: parsedDocHash.blockId });
+        await loadDoc(parsedDocRoute.docId, true, {
+          preserveBlockId: parsedDocRoute.blockId,
+          historyMode: 'replace',
+        });
       } else if (folderMatch && folderMatch[1]) {
         activeView.value = 'explorer';
         activeFolderId.value = folderMatch[1];
@@ -2162,7 +2205,7 @@ export function App() {
         if (deletedFolderIds.includes(activeFolderId.value)) {
           activeFolderId.value = 'all';
           if (typeof window !== 'undefined' && window.location.hash.startsWith('#folder=')) {
-            window.location.hash = '';
+            updateLocationHash('', 'replace');
             localStorage.setItem('nraft_active_folder_id', 'all');
           }
         }
@@ -2244,7 +2287,7 @@ export function App() {
       activeFolderId.value = 'all';
       sidebarCollapsed.value = nextSidebarCollapsed;
       if (typeof window !== 'undefined') {
-        window.location.hash = '';
+        updateLocationHash('', 'push');
         localStorage.setItem('nraft_last_view', 'explorer');
         localStorage.removeItem('nraft_active_doc_id');
       }
@@ -2252,11 +2295,14 @@ export function App() {
       activeView.value = 'explorer';
       activeFolderId.value = 'folders-canvas';
       sidebarCollapsed.value = nextSidebarCollapsed;
+      if (typeof window !== 'undefined' && isDocPathname(window.location.pathname)) {
+        updateLocationHash('', 'replace');
+      }
     } else if (tab.type === 'graph') {
       activeView.value = 'graph';
       sidebarCollapsed.value = nextSidebarCollapsed;
       if (typeof window !== 'undefined') {
-        window.location.hash = '#view=graph';
+        updateLocationHash('#view=graph', 'push');
         localStorage.setItem('nraft_last_view', 'graph');
         localStorage.removeItem('nraft_active_doc_id');
       }
@@ -2264,7 +2310,7 @@ export function App() {
       activeView.value = 'mindmap';
       sidebarCollapsed.value = nextSidebarCollapsed;
       if (typeof window !== 'undefined') {
-        window.location.hash = '#view=mindmap';
+        updateLocationHash('#view=mindmap', 'push');
         localStorage.setItem('nraft_last_view', 'mindmap');
         localStorage.removeItem('nraft_active_doc_id');
       }
@@ -2272,7 +2318,7 @@ export function App() {
       activeView.value = 'tasks';
       sidebarCollapsed.value = nextSidebarCollapsed;
       if (typeof window !== 'undefined') {
-        window.location.hash = '#view=tasks';
+        updateLocationHash('#view=tasks', 'push');
         localStorage.setItem('nraft_last_view', 'tasks');
         localStorage.removeItem('nraft_active_doc_id');
       }
@@ -2280,7 +2326,7 @@ export function App() {
       activeView.value = 'calendar';
       sidebarCollapsed.value = nextSidebarCollapsed;
       if (typeof window !== 'undefined') {
-        window.location.hash = '#view=calendar';
+        updateLocationHash('#view=calendar', 'push');
         localStorage.setItem('nraft_last_view', 'calendar');
         localStorage.removeItem('nraft_active_doc_id');
       }
@@ -2288,7 +2334,7 @@ export function App() {
       activeView.value = 'shared';
       sidebarCollapsed.value = nextSidebarCollapsed;
       if (typeof window !== 'undefined') {
-        window.location.hash = '#view=shared';
+        updateLocationHash('#view=shared', 'push');
         localStorage.setItem('nraft_last_view', 'shared');
         localStorage.removeItem('nraft_active_doc_id');
       }
@@ -2467,7 +2513,7 @@ export function App() {
     const url =
       st.type === 'folder'
         ? `${window.location.origin}/#folder=${st.targetId}`
-        : (st.isPublic && st.publicUrl) || `${window.location.origin}/#doc=${st.targetId}`;
+        : (st.isPublic && st.publicUrl) || buildDocShareUrl(window.location.origin, st.targetId);
     navigator.clipboard.writeText(url).then(() => {
       toastMessage.value = { text: '連結已複製至剪貼簿', url };
     });

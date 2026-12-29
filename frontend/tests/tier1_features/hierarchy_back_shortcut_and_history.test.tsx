@@ -469,7 +469,7 @@ describe('全域資訊階層返回快捷鍵 (Cmd+ArrowLeft) 與瀏覽器歷史�
     expect(ev1.defaultPrevented).toBe(true);
     expect(activeView.value).toBe('editor');
     expect(currentDoc.value?.id).toBe('doc-p1');
-    expect(pushStateSpy).toHaveBeenCalledWith(null, '', '/#doc=doc-p1');
+    expect(pushStateSpy).toHaveBeenCalledWith(null, '', '/doc/doc-p1');
 
     // 2. 模擬瀏覽器上一頁觸發 popstate 回到空 Hash '' -> 應切回「所有文件」總管視圖
     window.history.replaceState(null, '', '/');

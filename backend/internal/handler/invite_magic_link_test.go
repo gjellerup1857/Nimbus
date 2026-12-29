@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -83,12 +84,20 @@ func TestInviteMemberAndAcceptMagicLinkFlow(t *testing.T) {
 	var inviteResp struct {
 		Code int `json:"code"`
 		Data struct {
-			MagicLink string                 `json:"magicLink"`
+			MagicLink string                  `json:"magicLink"`
 			Members   []model.WorkspaceMember `json:"members"`
+			EmailSent bool                    `json:"emailSent"`
+			Error     string                  `json:"error"`
 		} `json:"data"`
 	}
 	_ = json.NewDecoder(w.Body).Decode(&inviteResp)
 
+	if inviteResp.Data.EmailSent {
+		t.Fatalf("未配置郵件服務時 emailSent 應為 false")
+	}
+	if strings.TrimSpace(inviteResp.Data.Error) == "" {
+		t.Fatalf("未配置郵件服務時 error 文案不應為空")
+	}
 	if inviteResp.Data.MagicLink == "" {
 		t.Fatalf("預期返回 Magic Link，實際為空")
 	}
@@ -156,4 +165,104 @@ func TestInviteMemberAndAcceptMagicLinkFlow(t *testing.T) {
 
 func httpContextWithRoute(ctx context.Context, rctx *chi.Context) context.Context {
 	return context.WithValue(ctx, chi.RouteCtxKey, rctx)
+}
+
+type failingResendRoundTripper struct {
+	statusCode int
+	body       string
+}
+
+func (f failingResendRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	return &http.Response{
+		StatusCode: f.statusCode,
+		Status:     http.StatusText(f.statusCode),
+		Header:     make(http.Header),
+		Body:       io.NopCloser(strings.NewReader(f.body)),
+		Request:    req,
+	}, nil
+}
+
+func TestInviteMember_MailFailureReturnsEmailSentFalseWithoutLeakingInternalError(t *testing.T) {
+	tempDir := t.TempDir()
+	wsID := "ws-mail-fail-test"
+	ownerEmail := "owner-mailfail@example.com"
+	inviteeEmail := "invitee-mailfail@example.com"
+
+	_ = storage.WriteJSONAtomic(filepath.Join(tempDir, "users.json"), map[string]model.User{
+		ownerEmail: {
+			ID:         "usr-owner-mailfail",
+			Email:      ownerEmail,
+			Workspaces: []string{wsID},
+		},
+	})
+	_ = storage.WriteJSONAtomic(filepath.Join(tempDir, "workspaces", wsID, "meta.json"), model.WorkspaceMeta{
+		WorkspaceID: wsID,
+		Name:        "測試寄信失敗空間",
+		Type:        "team",
+		OwnerEmail:  ownerEmail,
+		Members: []model.WorkspaceMember{
+			{Email: ownerEmail, Name: "Owner", Role: "owner"},
+		},
+	})
+
+	internalDetail := `{"statusCode":403,"message":"The nraft.do domain is not verified on internal-provider-node-42"}`
+	h := &WorkspaceHandler{
+		DataDir: tempDir,
+		Mailer: &email.Mailer{
+			ResendAPIKey: "re_internal_secret_token_xyz",
+			AppBaseURL:   "https://nraft.do",
+			HTTPClient: &http.Client{
+				Transport: failingResendRoundTripper{
+					statusCode: http.StatusForbidden,
+					body:       internalDetail,
+				},
+			},
+		},
+	}
+
+	reqBody, _ := json.Marshal(map[string]string{
+		"email": inviteeEmail,
+		"role":  "editor",
+		"name":  "Invitee",
+	})
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/workspaces/"+wsID+"/invite", bytes.NewReader(reqBody))
+	rctx := chi.NewRouteContext()
+	rctx.URLParams.Add("ws", wsID)
+	req = req.WithContext(context.WithValue(req.Context(), auth.UserIDKey, "usr-owner-mailfail"))
+	req = req.WithContext(httpContextWithRoute(req.Context(), rctx))
+	rec := httptest.NewRecorder()
+
+	h.InviteMember(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("InviteMember 寄信失敗時仍應成功建立邀請連結並回 200，實際: %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	rawBody := rec.Body.String()
+	var resp struct {
+		Code int `json:"code"`
+		Data struct {
+			MagicLink string `json:"magicLink"`
+			EmailSent bool   `json:"emailSent"`
+			Error     string `json:"error"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(rawBody), &resp); err != nil {
+		t.Fatalf("解析回應 JSON 失敗: %v", err)
+	}
+
+	if resp.Data.EmailSent {
+		t.Fatalf("寄信失敗時 emailSent 必須為 false")
+	}
+	if strings.TrimSpace(resp.Data.Error) == "" {
+		t.Fatalf("寄信失敗時 error 欄位不可為空")
+	}
+	if resp.Data.MagicLink == "" {
+		t.Fatalf("寄信失敗時仍應回傳備用 magicLink")
+	}
+	for _, leaked := range []string{"403", "domain is not verified", "internal-provider-node-42", "re_internal_secret_token_xyz", "Resend API"} {
+		if strings.Contains(rawBody, leaked) {
+			t.Fatalf("InviteMember 回應不可洩漏內部寄信錯誤細節 %q，實際回應: %s", leaked, rawBody)
+		}
+	}
 }

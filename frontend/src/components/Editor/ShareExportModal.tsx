@@ -7,6 +7,7 @@ import { currentDoc, workspaceMeta } from '../../state/docs';
 import { ApiService } from '../../services/api';
 import { LocalDocStore } from '../../services/idb';
 import { detectDocumentSecrets } from '../../utils/secretDetector';
+import { buildDocShareUrl } from '../../utils/docRoute';
 import {
   formatDocumentAsMarkdown,
   copyTextWithFallback,
@@ -110,12 +111,12 @@ export function ShareExportModal({
 
   // 1. 複製協作連結
   const handleCopyShareLink = () => {
-    const url = `${window.location.origin}/#doc=${document.id}`;
+    const url = buildDocShareUrl(window.location.origin, document.id);
     void copyTextWithFallback(url).then((ok) => {
       if (ok) {
         toastMessage.value = {
           text: isPrivateDoc
-            ? '已複製內部協作連結（僅授權成員可存取）！'
+            ? '已複製內部協作連結（僅授權成員可存取；私有文件預覽會隱藏標題以保護隱私）'
             : '已複製多人協作連結至剪貼簿！',
           url,
         };

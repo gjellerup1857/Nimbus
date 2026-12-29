@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"compress/gzip"
 	"context"
 	"encoding/json"
@@ -114,7 +115,9 @@ func main() {
 	publishHandler := &handler.PublishHandler{DataDir: absDataDir, R2Publisher: r2Publisher, R2Queue: r2Queue}
 	aiHandler := &handler.AIHandler{DataDir: absDataDir, R2Publisher: r2Publisher, R2Queue: r2Queue}
 	syncHandler := &handler.SyncHandler{DataDir: absDataDir, DocHandler: docHandler, R2Publisher: r2Publisher, R2Queue: r2Queue}
-	workspaceHandler := &handler.WorkspaceHandler{DataDir: absDataDir, R2Publisher: r2Publisher, R2Queue: r2Queue, Mailer: email.NewMailerFromEnv()}
+	mailer := email.NewMailerFromEnv()
+	log.Printf("[Nraft.do] ✉️ 郵件服務狀態: %s", mailer.DescribeConfig())
+	workspaceHandler := &handler.WorkspaceHandler{DataDir: absDataDir, R2Publisher: r2Publisher, R2Queue: r2Queue, Mailer: mailer}
 	attachmentHandler := &handler.AttachmentHandler{DataDir: absDataDir, R2Publisher: r2Publisher, R2Queue: r2Queue}
 	pluginHandler := &handler.PluginHandler{DataDir: absDataDir, R2Publisher: r2Publisher, R2Queue: r2Queue, AIHandler: aiHandler}
 	mcpHandler := &handler.MCPHandler{DataDir: absDataDir, R2Publisher: r2Publisher, R2Queue: r2Queue}
@@ -313,7 +316,7 @@ func main() {
 	var closeStaticRoot func() error
 	if absStatic, err := filepath.Abs(staticDir); err == nil {
 		if info, err := os.Stat(absStatic); err == nil && info.IsDir() {
-			staticHandler, closer, rootErr := newStaticFileHandler(absStatic)
+			staticHandler, closer, rootErr := newStaticFileHandlerWithMeta(absStatic, docHandler.ResolvePublicDocPreviewMeta)
 			if rootErr != nil {
 				log.Printf("[Nraft.do] ⚠️ 無法掛載靜態前端目錄 %s: %v", absStatic, rootErr)
 			} else {
@@ -915,6 +918,11 @@ func hasHiddenPathSegment(p string) bool {
 
 // newStaticFileHandler 透過 Go 1.26 os.OpenRoot 建立抗 symlink 逃逸與目錄穿越的靜態資源與 SPA 處理器。
 func newStaticFileHandler(absStatic string) (http.Handler, func() error, error) {
+	return newStaticFileHandlerWithMeta(absStatic, nil)
+}
+
+// newStaticFileHandlerWithMeta 建立支援公開文件動態 OG/Title 注入的靜態資源與 SPA 處理器。
+func newStaticFileHandlerWithMeta(absStatic string, resolveDocPreview func(*http.Request) *handler.PublicDocPreviewMeta) (http.Handler, func() error, error) {
 	root, err := os.OpenRoot(absStatic)
 	if err != nil {
 		return nil, nil, err
@@ -945,6 +953,56 @@ func newStaticFileHandler(absStatic string) (http.Handler, func() error, error) 
 	}
 
 	serveIndexHTML := func(w http.ResponseWriter, req *http.Request) {
+		isDocRoute := handler.ExtractDocIDFromPublicRoute(req) != ""
+		if isDocRoute && resolveDocPreview != nil {
+			if meta := resolveDocPreview(req); meta != nil {
+				f, openErr := root.Open("index.html")
+				if openErr != nil {
+					http.NotFound(w, req)
+					return
+				}
+				info, statErr := f.Stat()
+				if statErr != nil || info.IsDir() {
+					_ = f.Close()
+					http.NotFound(w, req)
+					return
+				}
+				const maxIndexHTMLBytes = 1 << 20
+				raw, readErr := io.ReadAll(io.LimitReader(f, maxIndexHTMLBytes+1))
+				_ = f.Close()
+				if readErr != nil {
+					http.NotFound(w, req)
+					return
+				}
+				if len(raw) <= maxIndexHTMLBytes {
+					rewritten := handler.InjectPublicDocPreviewMeta(raw, meta)
+					modTime := info.ModTime()
+					if meta.UpdatedAt > 0 {
+						if docMod := time.UnixMilli(meta.UpdatedAt); docMod.After(modTime) {
+							modTime = docMod
+						}
+					}
+					w.Header().Set("Content-Type", "text/html; charset=utf-8")
+					w.Header().Set("Cache-Control", "no-cache, must-revalidate")
+					w.Header().Set("Link", `</.well-known/ard.json>; rel="ard"`)
+					http.ServeContent(w, req, "index.html", modTime, bytes.NewReader(rewritten))
+					return
+				}
+			} else {
+				if !serveFromRoot(
+					w,
+					req,
+					"index.html",
+					"text/html; charset=utf-8",
+					"no-store",
+					`</.well-known/ard.json>; rel="ard"`,
+				) {
+					http.NotFound(w, req)
+				}
+				return
+			}
+		}
+
 		if !serveFromRoot(
 			w,
 			req,

@@ -50,6 +50,7 @@ import {
 } from '../../utils/cardRowLayout';
 import { resolveOrderedListMarkers, syncOrderedListMeta } from '../../utils/orderedListNumbering';
 import { isSubDocCarrierBlock } from '../../utils/docFilter';
+import { buildDocShareUrl } from '../../utils/docRoute';
 
 const normalizeAndSyncBlocks = (list: Block[]): Block[] =>
   syncOrderedListMeta(normalizeBlockRows(list));
@@ -4258,7 +4259,7 @@ export function BlockEditor({
     };
 
     const handleCopyBlockLink = (block: Block) => {
-      const url = `${window.location.origin}${window.location.pathname}#doc=${document.id}&block=${encodeURIComponent(block.id)}`;
+      const url = buildDocShareUrl(window.location.origin, document.id, block.id);
       void copyTextWithFallback(url).then((ok) => {
         if (ok) {
           toastMessage.value = { text: '已複製區塊連結至剪貼簿', url };
@@ -5745,7 +5746,7 @@ export function BlockEditor({
   }, [document.id, commentSyncEvent.value?.seq]);
 
   const handleCopyDocLink = () => {
-    const url = `${window.location.origin}/#doc=${document.id}`;
+    const url = buildDocShareUrl(window.location.origin, document.id);
     navigator.clipboard.writeText(url).then(() => {
       toastMessage.value = { text: '已複製筆記專屬連結至剪貼簿', url };
     });

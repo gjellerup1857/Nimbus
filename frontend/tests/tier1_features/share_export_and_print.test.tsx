@@ -343,7 +343,7 @@ describe('分享 > 匯出全功能與純淨列印／PDF 測試套件', () => {
     // 6. 複製連結
     getBtn('copy-link').click();
     await new Promise((r) => setTimeout(r, 20));
-    expect(clipboardText).toContain('#doc=doc-8daee90b');
+    expect(clipboardText).toBe(`${window.location.origin}/doc/doc-8daee90b`);
 
     // 7. PDF 與 8. 列印：立即關閉彈窗、清空 toast、切換文件標題並呼叫 window.print()
     toastMessage.value = { text: '殘留提示不應被印出' };

@@ -2,6 +2,7 @@ import { h, Fragment } from 'preact';
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import type { BlockCommentItem } from '../../types';
 import { copyTextWithFallback } from '../../utils/inlineMarkdown';
+import { buildDocShareUrl } from '../../utils/docRoute';
 import { toastMessage, openRightCommentsSidebar } from '../../state/ui';
 import { openNotificationCenter } from '../../state/notifications';
 import { CloseIcon } from '../Common/LineIcons';
@@ -269,11 +270,11 @@ export function BlockSocialFooter({
   const handleCopyBlockLink = () => {
     setShowMoreMenu(false);
     if (!docId) return;
-    const base =
+    const origin =
       typeof window !== 'undefined' && window.location
-        ? `${window.location.origin}${window.location.pathname}`
+        ? window.location.origin
         : '';
-    const link = `${base}#doc=${encodeURIComponent(docId)}&block=${encodeURIComponent(blockId)}`;
+    const link = buildDocShareUrl(origin, docId, blockId);
     void copyTextWithFallback(link).then((ok) => {
       toastMessage.value = {
         text: ok ? '已複製評論區塊連結' : '複製連結失敗，請手動複製',

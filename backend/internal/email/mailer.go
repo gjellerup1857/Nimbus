@@ -20,8 +20,12 @@ import (
 	"time"
 )
 
+const defaultFromAddress = "Nraft.do 團隊 <invitations@nraft.do>"
+
 type Mailer struct {
+	Provider     string
 	ResendAPIKey string
+	ResendFrom   string
 	SMTPHost     string
 	SMTPPort     int
 	SMTPUser     string
@@ -33,21 +37,21 @@ type Mailer struct {
 
 func NewMailerFromEnv() *Mailer {
 	port := 587
-	if pStr := os.Getenv("SMTP_PORT"); pStr != "" {
+	if pStr := strings.TrimSpace(os.Getenv("SMTP_PORT")); pStr != "" {
 		if p, err := strconv.Atoi(pStr); err == nil && p > 0 {
 			port = p
 		}
 	}
 
-	from := os.Getenv("SMTP_FROM")
-	if from == "" {
-		from = "Nraft.do 團隊 <invitations@nraft.do>"
+	smtpFrom := strings.TrimSpace(os.Getenv("MAIL_FROM"))
+	if smtpFrom == "" {
+		smtpFrom = strings.TrimSpace(os.Getenv("SMTP_FROM"))
 	}
 
-	baseURL := os.Getenv("APP_BASE_URL")
+	baseURL := strings.TrimSpace(os.Getenv("APP_BASE_URL"))
 	if baseURL == "" {
-		if os.Getenv("FLY_APP_NAME") != "" {
-			baseURL = "https://" + os.Getenv("FLY_APP_NAME") + ".fly.dev"
+		if flyApp := strings.TrimSpace(os.Getenv("FLY_APP_NAME")); flyApp != "" {
+			baseURL = "https://" + flyApp + ".fly.dev"
 		} else {
 			baseURL = "https://nraft-docs-rebecca.fly.dev"
 		}
@@ -55,15 +59,116 @@ func NewMailerFromEnv() *Mailer {
 	baseURL = strings.TrimRight(baseURL, "/")
 
 	return &Mailer{
+		Provider:     strings.ToLower(strings.TrimSpace(os.Getenv("MAIL_PROVIDER"))),
 		ResendAPIKey: strings.TrimSpace(os.Getenv("RESEND_API_KEY")),
+		ResendFrom:   strings.TrimSpace(os.Getenv("RESEND_FROM")),
 		SMTPHost:     strings.TrimSpace(os.Getenv("SMTP_HOST")),
 		SMTPPort:     port,
 		SMTPUser:     strings.TrimSpace(os.Getenv("SMTP_USER")),
 		SMTPPass:     strings.TrimSpace(os.Getenv("SMTP_PASS")),
-		SMTPFrom:     from,
+		SMTPFrom:     smtpFrom,
 		AppBaseURL:   baseURL,
 		HTTPClient:   &http.Client{Timeout: 10 * time.Second},
 	}
+}
+
+func (m *Mailer) normalizedProvider() string {
+	if m == nil {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(m.Provider))
+}
+
+func (m *Mailer) effectiveSMTPPort() int {
+	if m != nil && m.SMTPPort > 0 {
+		return m.SMTPPort
+	}
+	return 587
+}
+
+func (m *Mailer) resolveResendFrom() string {
+	if m != nil {
+		if v := strings.TrimSpace(m.ResendFrom); v != "" {
+			return v
+		}
+		if v := strings.TrimSpace(m.SMTPFrom); v != "" {
+			return v
+		}
+	}
+	return defaultFromAddress
+}
+
+func (m *Mailer) resolveSMTPFrom() string {
+	if m != nil {
+		if v := strings.TrimSpace(m.SMTPFrom); v != "" {
+			return v
+		}
+		if u := strings.TrimSpace(m.SMTPUser); u != "" {
+			if safeUser, err := parseSafeRecipientEmail(u); err == nil {
+				return fmt.Sprintf("Nraft.do 團隊 <%s>", safeUser)
+			}
+		}
+	}
+	return defaultFromAddress
+}
+
+// DescribeConfig 回傳不含任何密鑰（API Key / SMTP 密碼）的郵件服務安全配置摘要，供伺服器啟動診斷使用
+func (m *Mailer) DescribeConfig() string {
+	if m == nil {
+		return "mode=uninitialized channels=none"
+	}
+
+	mode := m.normalizedProvider()
+	if mode == "" {
+		mode = "auto"
+	}
+
+	hasResend := strings.TrimSpace(m.ResendAPIKey) != ""
+	smtpHost := strings.TrimSpace(m.SMTPHost)
+	hasSMTP := smtpHost != ""
+
+	var enabled []string
+	switch mode {
+	case "smtp":
+		if hasSMTP {
+			enabled = append(enabled, "smtp")
+		}
+	case "resend":
+		if hasResend {
+			enabled = append(enabled, "resend")
+		}
+	default:
+		if hasResend {
+			enabled = append(enabled, "resend")
+		}
+		if hasSMTP {
+			enabled = append(enabled, "smtp")
+		}
+	}
+
+	channelDesc := "none"
+	if len(enabled) > 0 {
+		channelDesc = strings.Join(enabled, ",")
+	}
+
+	parts := []string{
+		fmt.Sprintf("mode=%s", mode),
+		fmt.Sprintf("channels=%s", channelDesc),
+	}
+	if hasResend {
+		parts = append(parts, fmt.Sprintf("resend_from=%q", sanitizeHeaderText(m.resolveResendFrom())))
+	}
+	if hasSMTP {
+		hasSMTPAuth := strings.TrimSpace(m.SMTPUser) != "" && m.SMTPPass != ""
+		parts = append(parts, fmt.Sprintf("smtp=%s:%d", smtpHost, m.effectiveSMTPPort()))
+		parts = append(parts, fmt.Sprintf("smtp_auth=%t", hasSMTPAuth))
+		parts = append(parts, fmt.Sprintf("smtp_from=%q", sanitizeHeaderText(m.resolveSMTPFrom())))
+	}
+	if !hasResend && !hasSMTP {
+		parts = append(parts, "status=unconfigured")
+	}
+
+	return strings.Join(parts, " ")
 }
 
 type InviteEmailData struct {
@@ -248,22 +353,26 @@ func parseSafeRecipientEmail(raw string) (string, error) {
 	return strings.ToLower(strings.TrimSpace(addr.Address)), nil
 }
 
-func parseSafeFromAddress(raw string) (headerFrom string, envelopeFrom string, err error) {
+func parseSafeFromAddress(raw string) (headerFrom string, rfc5322From string, envelopeFrom string, err error) {
 	if strings.ContainsAny(raw, "\r\n\x00") {
-		return "", "", fmt.Errorf("寄件人設定含非法換行或控制字元")
+		return "", "", "", fmt.Errorf("寄件人設定含非法換行或控制字元")
 	}
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
-		trimmed = "Nraft.do 團隊 <invitations@nraft.do>"
+		trimmed = defaultFromAddress
 	}
 	addr, err := mail.ParseAddress(trimmed)
 	if err != nil || addr == nil || strings.TrimSpace(addr.Address) == "" {
-		return "", "", fmt.Errorf("無效的寄件人 Email 格式: %w", err)
+		return "", "", "", fmt.Errorf("無效的寄件人 Email 格式: %w", err)
 	}
-	if strings.ContainsAny(addr.Address, "\r\n\x00") {
-		return "", "", fmt.Errorf("無效的寄件人地址")
+	if strings.ContainsAny(addr.Address, "\r\n\x00") || strings.ContainsAny(addr.Name, "\r\n\x00") {
+		return "", "", "", fmt.Errorf("無效的寄件人地址")
 	}
-	return trimmed, addr.Address, nil
+	encodedFrom := addr.String()
+	if strings.ContainsAny(encodedFrom, "\r\n\x00") {
+		return "", "", "", fmt.Errorf("無效的寄件人標頭格式")
+	}
+	return trimmed, encodedFrom, addr.Address, nil
 }
 
 func (m *Mailer) sendViaSMTPWithContext(ctx context.Context, envelopeFrom, toEmail string, msg []byte) error {
@@ -277,16 +386,18 @@ func (m *Mailer) sendViaSMTPWithContext(ctx context.Context, envelopeFrom, toEma
 	}
 	deadline, _ := ctx.Deadline()
 
-	addr := fmt.Sprintf("%s:%d", m.SMTPHost, m.SMTPPort)
+	smtpHost := strings.TrimSpace(m.SMTPHost)
+	smtpPort := m.effectiveSMTPPort()
+	addr := fmt.Sprintf("%s:%d", smtpHost, smtpPort)
 	netDialer := &net.Dialer{Timeout: 10 * time.Second}
 	tlsConfig := &tls.Config{
-		ServerName: m.SMTPHost,
+		ServerName: smtpHost,
 		MinVersion: tls.VersionTLS12,
 	}
 
 	var conn net.Conn
 	var err error
-	if m.SMTPPort == 465 {
+	if smtpPort == 465 {
 		tlsDialer := &tls.Dialer{
 			NetDialer: netDialer,
 			Config:    tlsConfig,
@@ -307,24 +418,24 @@ func (m *Mailer) sendViaSMTPWithContext(ctx context.Context, envelopeFrom, toEma
 		_ = conn.SetDeadline(deadline)
 	}
 
-	c, err := smtp.NewClient(conn, m.SMTPHost)
+	c, err := smtp.NewClient(conn, smtpHost)
 	if err != nil {
 		return fmt.Errorf("建立 SMTP 客戶端失敗: %w", err)
 	}
 	defer c.Close()
 
-	if m.SMTPPort != 465 {
+	if smtpPort != 465 {
 		if ok, _ := c.Extension("STARTTLS"); ok {
 			if err = c.StartTLS(tlsConfig); err != nil {
 				return fmt.Errorf("SMTP STARTTLS 交握失敗: %w", err)
 			}
-		} else if !isLoopbackSMTPHost(m.SMTPHost) {
-			return fmt.Errorf("遠端 SMTP 伺服器 %s:%d 不支援 STARTTLS，拒絕明文傳送", m.SMTPHost, m.SMTPPort)
+		} else if !isLoopbackSMTPHost(smtpHost) {
+			return fmt.Errorf("遠端 SMTP 伺服器 %s:%d 不支援 STARTTLS，拒絕明文傳送", smtpHost, smtpPort)
 		}
 	}
 
 	if m.SMTPUser != "" && m.SMTPPass != "" {
-		auth := smtp.PlainAuth("", m.SMTPUser, m.SMTPPass, m.SMTPHost)
+		auth := smtp.PlainAuth("", m.SMTPUser, m.SMTPPass, smtpHost)
 		if err = c.Auth(auth); err != nil {
 			return fmt.Errorf("SMTP 認證失敗: %w", err)
 		}
@@ -350,73 +461,151 @@ func (m *Mailer) sendViaSMTPWithContext(ctx context.Context, envelopeFrom, toEma
 	return nil
 }
 
-// SendInviteEmail 發送工作區邀請真實郵件（自動路由 Resend API 或 SMTP 傳輸）
+func (m *Mailer) sendViaResend(ctx context.Context, headerFrom, safeTo, subject, htmlBody string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	apiKey := strings.TrimSpace(m.ResendAPIKey)
+	payload := map[string]interface{}{
+		"from":    headerFrom,
+		"to":      []string{safeTo},
+		"subject": subject,
+		"html":    htmlBody,
+	}
+	bodyBytes, err := json.Marshal(payload)
+	if err != nil {
+		return fmt.Errorf("序列化 Resend 郵件請求失敗: %w", err)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://api.resend.com/emails", bytes.NewReader(bodyBytes))
+	if err != nil {
+		return fmt.Errorf("建立 Resend 請求失敗: %w", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+apiKey)
+	req.Header.Set("Content-Type", "application/json")
+
+	httpClient := m.HTTPClient
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: 10 * time.Second}
+	}
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("呼叫 Resend API 失敗: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		log.Printf("[Nraft.do Mailer] 🚀 已透過 Resend API 成功發送邀請信至 %s", safeTo)
+		return nil
+	}
+
+	respBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 4*1024))
+	errDetail := strings.TrimSpace(string(respBytes))
+	if apiKey != "" && errDetail != "" {
+		errDetail = strings.ReplaceAll(errDetail, apiKey, "[REDACTED]")
+	}
+	if errDetail == "" {
+		errDetail = http.StatusText(resp.StatusCode)
+	}
+	log.Printf("[Nraft.do Mailer] ⚠️ Resend 回應非 2xx (status=%d): %s", resp.StatusCode, errDetail)
+	return fmt.Errorf("Resend API 回應狀態 %d: %s", resp.StatusCode, errDetail)
+}
+
+func (m *Mailer) sendViaSMTP(ctx context.Context, rfc5322From, envelopeFrom, safeTo, subject, htmlBody string) error {
+	var msg bytes.Buffer
+	msg.WriteString("From: " + rfc5322From + "\r\n")
+	msg.WriteString("To: " + safeTo + "\r\n")
+	msg.WriteString("Date: " + time.Now().UTC().Format(time.RFC1123Z) + "\r\n")
+	msg.WriteString("Subject: =?UTF-8?B?" + base64.StdEncoding.EncodeToString([]byte(subject)) + "?=\r\n")
+	msg.WriteString("MIME-Version: 1.0\r\n")
+	msg.WriteString("Content-Type: text/html; charset=UTF-8\r\n")
+	msg.WriteString("\r\n")
+	msg.WriteString(htmlBody)
+
+	if err := m.sendViaSMTPWithContext(ctx, envelopeFrom, safeTo, msg.Bytes()); err != nil {
+		return err
+	}
+	log.Printf("[Nraft.do Mailer] 🚀 已透過 SMTP (%s:%d) 成功發送邀請信至 %s", strings.TrimSpace(m.SMTPHost), m.effectiveSMTPPort(), safeTo)
+	return nil
+}
+
+// SendInviteEmail 發送工作區邀請真實郵件（依 MAIL_PROVIDER 或自動備援路由 Resend API / SMTP 傳輸）
 func (m *Mailer) SendInviteEmail(ctx context.Context, data InviteEmailData, toEmail string) error {
 	safeTo, err := parseSafeRecipientEmail(toEmail)
 	if err != nil {
 		return err
 	}
-	headerFrom, envelopeFrom, err := parseSafeFromAddress(m.SMTPFrom)
-	if err != nil {
-		return err
-	}
 
 	subject, htmlBody := BuildInviteEmailHTML(data)
+	provider := m.normalizedProvider()
+	hasResend := strings.TrimSpace(m.ResendAPIKey) != ""
+	hasSMTP := strings.TrimSpace(m.SMTPHost) != ""
 
-	// 1. 優先使用 Resend REST API (若配置了 RESEND_API_KEY)
-	if m.ResendAPIKey != "" {
-		payload := map[string]interface{}{
-			"from":    headerFrom,
-			"to":      []string{safeTo},
-			"subject": subject,
-			"html":    htmlBody,
+	switch provider {
+	case "smtp":
+		if !hasSMTP {
+			return fmt.Errorf("MAIL_PROVIDER=smtp 但尚未配置 SMTP_HOST")
 		}
-		bodyBytes, _ := json.Marshal(payload)
-
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://api.resend.com/emails", bytes.NewReader(bodyBytes))
+		_, rfc5322From, envelopeFrom, err := parseSafeFromAddress(m.resolveSMTPFrom())
 		if err != nil {
-			return fmt.Errorf("建立 Resend 請求失敗: %w", err)
-		}
-		req.Header.Set("Authorization", "Bearer "+m.ResendAPIKey)
-		req.Header.Set("Content-Type", "application/json")
-
-		httpClient := m.HTTPClient
-		if httpClient == nil {
-			httpClient = &http.Client{Timeout: 10 * time.Second}
-		}
-		resp, err := httpClient.Do(req)
-		if err != nil {
-			return fmt.Errorf("呼叫 Resend API 失敗: %w", err)
-		}
-		defer resp.Body.Close()
-
-		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-			log.Printf("[Nraft.do Mailer] 🚀 已透過 Resend API 成功發送邀請信至 %s", safeTo)
-			return nil
-		}
-		respBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 8*1024))
-		log.Printf("[Nraft.do Mailer] ⚠️ Resend 回應非 2xx (status=%d): %s", resp.StatusCode, string(respBytes))
-	}
-
-	// 2. 備選使用標準 SMTP (若配置了 SMTP_HOST)
-	if m.SMTPHost != "" {
-		var msg bytes.Buffer
-		msg.WriteString("From: " + headerFrom + "\r\n")
-		msg.WriteString("To: " + safeTo + "\r\n")
-		msg.WriteString("Subject: =?UTF-8?B?" + base64.StdEncoding.EncodeToString([]byte(subject)) + "?=\r\n")
-		msg.WriteString("MIME-Version: 1.0\r\n")
-		msg.WriteString("Content-Type: text/html; charset=UTF-8\r\n")
-		msg.WriteString("\r\n")
-		msg.WriteString(htmlBody)
-
-		if err := m.sendViaSMTPWithContext(ctx, envelopeFrom, safeTo, msg.Bytes()); err != nil {
 			return err
 		}
-		log.Printf("[Nraft.do Mailer] 🚀 已透過 SMTP (Port %d) 成功發送邀請信至 %s", m.SMTPPort, safeTo)
-		return nil
-	}
+		return m.sendViaSMTP(ctx, rfc5322From, envelopeFrom, safeTo, subject, htmlBody)
 
-	// 3. 若皆未配置，記錄日誌（絕不明文輸出敏感 Magic Link Token）並返回指示
-	log.Printf("[Nraft.do Mailer] ℹ️ 未檢測到 RESEND_API_KEY 或 SMTP_HOST，無法寄送邀請信（收件人: %s，工作區: %s）", safeTo, sanitizeHeaderText(data.WorkspaceName))
-	return fmt.Errorf("伺服器尚未配置 RESEND_API_KEY 或 SMTP_HOST 郵件外送服務")
+	case "resend":
+		if !hasResend {
+			return fmt.Errorf("MAIL_PROVIDER=resend 但尚未配置 RESEND_API_KEY")
+		}
+		headerFrom, _, _, err := parseSafeFromAddress(m.resolveResendFrom())
+		if err != nil {
+			return err
+		}
+		return m.sendViaResend(ctx, headerFrom, safeTo, subject, htmlBody)
+
+	default:
+		if !hasResend && !hasSMTP {
+			// 若皆未配置，記錄日誌（絕不明文輸出敏感 Magic Link Token）並返回指示
+			log.Printf("[Nraft.do Mailer] ℹ️ 未檢測到 RESEND_API_KEY 或 SMTP_HOST，無法寄送邀請信（收件人: %s，工作區: %s）", safeTo, sanitizeHeaderText(data.WorkspaceName))
+			return fmt.Errorf("伺服器尚未配置 RESEND_API_KEY 或 SMTP_HOST 郵件外送服務")
+		}
+
+		var resendErr, smtpErr error
+
+		// 1. 優先使用 Resend REST API（若配置了 RESEND_API_KEY）
+		if hasResend {
+			headerFrom, _, _, fromErr := parseSafeFromAddress(m.resolveResendFrom())
+			if fromErr != nil {
+				resendErr = fromErr
+			} else {
+				resendErr = m.sendViaResend(ctx, headerFrom, safeTo, subject, htmlBody)
+			}
+			if resendErr == nil {
+				return nil
+			}
+		}
+
+		// 2. 備選或主要使用標準 SMTP（若配置了 SMTP_HOST）
+		if hasSMTP {
+			if resendErr != nil {
+				log.Printf("[Nraft.do Mailer] 🔁 Resend 發送失敗 (%v)，將自動切換至 SMTP (%s:%d) 備援發送至 %s", resendErr, strings.TrimSpace(m.SMTPHost), m.effectiveSMTPPort(), safeTo)
+			}
+			_, rfc5322From, envelopeFrom, fromErr := parseSafeFromAddress(m.resolveSMTPFrom())
+			if fromErr != nil {
+				smtpErr = fromErr
+			} else {
+				smtpErr = m.sendViaSMTP(ctx, rfc5322From, envelopeFrom, safeTo, subject, htmlBody)
+			}
+			if smtpErr == nil {
+				return nil
+			}
+		}
+
+		if resendErr != nil && smtpErr != nil {
+			return fmt.Errorf("Resend 發送失敗 (%v)；SMTP 備援亦失敗 (%v)", resendErr, smtpErr)
+		}
+		if resendErr != nil {
+			return resendErr
+		}
+		return smtpErr
+	}
 }

@@ -253,6 +253,7 @@ describe('標籤刪除全鏈路同步與側欄四分區垂直拉伸整合測試'
     document.body.appendChild(container);
     localStorage.clear();
     if (typeof window !== 'undefined') {
+      window.history.replaceState(null, '', '/');
       window.location.hash = '';
     }
 
@@ -336,6 +337,7 @@ describe('標籤刪除全鏈路同步與側欄四分區垂直拉伸整合測試'
     document.body.classList.remove('is-resizing-sidebar-section');
     localStorage.clear();
     if (typeof window !== 'undefined') {
+      window.history.replaceState(null, '', '/');
       window.location.hash = '';
     }
   });

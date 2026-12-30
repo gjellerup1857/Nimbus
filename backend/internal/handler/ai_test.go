@@ -92,7 +92,7 @@ func TestAIHandler_FetchModels_OpenRouterCatalogAndHeaders(t *testing.T) {
 	if capturedAuth != "Bearer sk-or-v1-test123" {
 		t.Errorf("未正確傳送 Bearer Token，實際: %q", capturedAuth)
 	}
-	if capturedTitle != "Nraft.do" {
+	if capturedTitle != "Nimbus" {
 		t.Errorf("未正確傳送 X-Title 標頭，實際: %q", capturedTitle)
 	}
 
@@ -401,11 +401,19 @@ func TestAIHandler_BuiltinAndSystemPrompt_ConsistentNraftBrand(t *testing.T) {
 	}
 
 	streamText := assembled.String()
-	if !strings.Contains(streamText, "助理即可為您即時提煉結構化重點與行動清單") {
-		t.Errorf("空文件摘要 SSE 回覆應包含更新後的「助理」文案，實際: %q", streamText)
+	if !strings.Contains(streamText, "Glow 即可為您即時提煉結構化重點與行動清單") {
+		t.Errorf("空文件摘要 SSE 回覆應包含更新後的「Glow」文案，實際: %q", streamText)
+	}
+	translateEmpty := buildSmartNraftResponse(AIChatRequest{
+		Action:   "translate",
+		DocTitle: "空白筆記",
+		DocText:  "",
+	})
+	if !strings.Contains(translateEmpty, "多語系翻譯（Glow）") {
+		t.Errorf("空文件翻譯回覆應包含「多語系翻譯（Glow）」，實際: %q", translateEmpty)
 	}
 
-	// 3. 驗證外部 LLM 預設 system prompt 正確標示為 Nraft.do 助理
+	// 3. 驗證外部 LLM 預設 system prompt 正確標示為 Nimbus 與專屬 AI 助理 Glow
 	var capturedSystemPrompt string
 	mockUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
@@ -438,8 +446,8 @@ func TestAIHandler_BuiltinAndSystemPrompt_ConsistentNraftBrand(t *testing.T) {
 	if extRec.Code != http.StatusOK {
 		t.Fatalf("外部模型串流預期 200，實際: %d (%s)", extRec.Code, extRec.Body.String())
 	}
-	if !strings.Contains(capturedSystemPrompt, "Nraft.do") {
-		t.Errorf("預設 system prompt 應正確標示 Nraft.do，實際: %q", capturedSystemPrompt)
+	if !strings.Contains(capturedSystemPrompt, "Nimbus") || !strings.Contains(capturedSystemPrompt, "Glow") || !strings.Contains(capturedSystemPrompt, "助理") {
+		t.Errorf("預設 system prompt 應正確標示 Nimbus 與 Glow 助理，實際: %q", capturedSystemPrompt)
 	}
 }
 

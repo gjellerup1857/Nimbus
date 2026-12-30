@@ -33,7 +33,7 @@ export function SSOPopup() {
   const [email, setEmail] = useState('');
 
   useEffect(() => {
-    document.title = 'Nraft.do 帳號登入引導';
+    document.title = 'Nimbus 帳號登入引導';
   }, []);
 
   const handleUsePasswordLogin = (e?: Event) => {
@@ -61,12 +61,12 @@ export function SSOPopup() {
         <div class="nui-sso-guide-brand">
           <img
             src="/logo.png"
-            alt="Nraft.do"
+            alt="Nimbus"
             width="28"
             height="28"
             class="nui-sso-guide-logo"
           />
-          <strong class="nui-sso-guide-brand-name">Nraft.do 帳號安全登入</strong>
+          <strong class="nui-sso-guide-brand-name">Nimbus 帳號安全登入</strong>
         </div>
 
         <h1 class="nui-sso-guide-title">
@@ -79,12 +79,12 @@ export function SSOPopup() {
           {isOAuthConfigured ? (
             <span>
               為確保帳號與工作區安全，此輔助視窗不支援無 OAuth 憑證的降級登入。
-              請返回 Nraft.do 主登入頁使用官方 {providerLabel} OAuth 授權視窗，或直接改用 Email 與密碼登入。
+              請返回 Nimbus 主登入頁使用官方 {providerLabel} OAuth 授權視窗，或直接改用 Email 與密碼登入。
             </span>
           ) : (
             <span>
               目前環境尚未啟用 {providerLabel} OAuth（未設定環境變數 <code>VITE_GOOGLE_CLIENT_ID</code>）。
-              請返回 Nraft.do 主登入頁改用 Email 與密碼登入。
+              請返回 Nimbus 主登入頁改用 Email 與密碼登入。
             </span>
           )}
         </div>

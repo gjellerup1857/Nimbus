@@ -78,6 +78,7 @@ import {
   CheckIcon,
   ChevronRightIcon,
   CloseIcon,
+  GlowIcon,
   PlusIcon,
   TrashIcon,
   UsersIcon,
@@ -1463,14 +1464,8 @@ export function WorkspaceSettings({ onClose, onSaveAiSettings, onSwitchWorkspace
               class={`nraft-settings-nav-item ${activeMenu === 'ai' ? 'nraft-settings-nav-item--active' : ''}`}
               onClick={() => handleSelectMenu('ai')}
             >
-              <svg class="nav-svg-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
-                <rect x="3" y="11" width="18" height="10" rx="2" />
-                <circle cx="12" cy="5" r="2" />
-                <path d="M12 7v4" />
-                <line x1="8" y1="16" x2="8.01" y2="16" />
-                <line x1="16" y1="16" x2="16.01" y2="16" />
-              </svg>
-              <span>助理</span>
+              <GlowIcon size={16} gradient={false} class="nav-svg-icon" />
+              <span>Glow</span>
             </button>
 
             <button
@@ -1541,7 +1536,7 @@ export function WorkspaceSettings({ onClose, onSaveAiSettings, onSwitchWorkspace
               {activeMenu === 'account' && '帳號設定'}
               {activeMenu === 'subscription' && '我的訂閱'}
               {activeMenu === 'integrations' && '整合服務與插件市場'}
-              {activeMenu === 'ai' && '助理'}
+              {activeMenu === 'ai' && 'Glow'}
               {activeMenu === 'notifications' && '通知'}
               {activeMenu === 'diagnostics' && '系統診斷'}
             </h2>
@@ -1968,11 +1963,11 @@ export function WorkspaceSettings({ onClose, onSaveAiSettings, onSwitchWorkspace
                 </div>
                 <div class="nraft-settings-list-divider" />
                 <div class="nraft-settings-list-row">
-                  <span class="nraft-settings-list-row__title">開啟 Nraft 時播放音效</span>
+                  <span class="nraft-settings-list-row__title">開啟 Nimbus 時播放音效</span>
                   <label class="nui-ios-switch">
                     <input
                       type="checkbox"
-                      aria-label="開啟 Nraft 時播放音效"
+                      aria-label="開啟 Nimbus 時播放音效"
                       checked={soundOnStartup.value}
                       onChange={(e) => {
                         const val = (e.target as HTMLInputElement).checked;
@@ -2324,7 +2319,7 @@ export function WorkspaceSettings({ onClose, onSaveAiSettings, onSwitchWorkspace
               <div class="nraft-settings-card">
                 <div class="nraft-settings-card__label">Cloudflare R2 邊緣靜態網站發布</div>
                 <p class="nraft-settings-subtext">
-                  Nraft.do 已直接接通 Cloudflare R2 高速全球邊緣網路。發布的單篇筆記或整個資料夾站點都會直接生成永久公開存取 HTML，免除任何維護費用！
+                  Nimbus 已直接接通 Cloudflare R2 高速全球邊緣網路。發布的單篇筆記或整個資料夾站點都會直接生成永久公開存取 HTML，免除任何維護費用！
                 </p>
                 <div class="nraft-settings-info-box">
                   <div class="nraft-settings-info-box__row">
@@ -2831,7 +2826,7 @@ export function WorkspaceSettings({ onClose, onSaveAiSettings, onSwitchWorkspace
                           onClose();
                         }}
                       >
-                        開啟助理面板
+                        開啟 Glow 面板
                       </button>
                       <button
                         type="button"
@@ -2962,7 +2957,7 @@ export function WorkspaceSettings({ onClose, onSaveAiSettings, onSwitchWorkspace
                 <div class="nraft-settings-card__label">目前訂閱方案</div>
                 <div class="nraft-settings-sub-header">
                   <div>
-                    <div class="nraft-settings-sub-plan-name">Nraft Starter (個人版)</div>
+                    <div class="nraft-settings-sub-plan-name">Nimbus Starter (個人版)</div>
                     <div class="nraft-settings-sub-plan-status">永久免費方案・已啟用</div>
                   </div>
                   <div class="nraft-settings-pill-badge">
@@ -3050,7 +3045,7 @@ export function WorkspaceSettings({ onClose, onSaveAiSettings, onSwitchWorkspace
                   <div>• 伺服器狀態：<strong>在線 (Fly.io nrt)</strong></div>
                   <div>• WebSocket 協作通道：<strong>正常監聽</strong></div>
                   <div>• 延遲 (Latency)：<strong>~24 ms</strong></div>
-                  <div>• 版本：<strong>Nraft.do 2.4.0 (Production)</strong></div>
+                  <div>• 版本：<strong>Nimbus 2.4.0 (Production)</strong></div>
                 </div>
               </div>
             </div>

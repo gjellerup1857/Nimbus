@@ -1,10 +1,11 @@
-# Nraft.do — 輕量極速、免外部資料庫的 AI 原生協作知識庫平台
+# Nimbus — 任何想法，都在雲裡。
 
-> **Lightweight, database-free collaborative workspace & block-based knowledge base built with Go 1.26 and Preact 10 (13 MB container image)** — POSIX atomic file storage + lock-free `UserCache`/`MetaCache` + embedded pure-Go SQLite FTS5 self-healing index + Cloudflare R2 write-behind backup + dynamic Open Graph `/doc/{id}` link previews + SMTP/Resend Magic Link invites + D3 knowledge graph/mindmap + unified Kanban tasks/calendar + resilient BYOK/OpenRouter AI assistant + MCP Server (`/api/v1/mcp`), ARD v0.91, `llms.txt` & WebMCP + Lighthouse 5×100.
+> **智慧筆記雲 —— 隨想、協作、AI 輔助**｜免維護外部資料庫、單機 256MB RAM（13 MB Docker 映像檔）即可 24 小時穩定自託管的現代區塊知識庫與協作工作區——結合零鎖快取、SQLite FTS5 全文索引、極致拆包首屏、企業級安全防禦、**Glow AI 助理**與 Agentic Web（MCP / ARD / `llms.txt` / WebMCP）原生支援。
 >
-> **免維護外部資料庫、單機 256MB RAM（13 MB Docker 映像檔）即可 24 小時穩定自託管的現代區塊知識庫與協作工作區**——結合零鎖快取、SQLite FTS5 全文索引、極致拆包首屏、企業級安全防禦與 Agentic Web（MCP / ARD / `llms.txt` / WebMCP）原生支援。
+> **Nimbus — All your ideas, in the cloud. Intelligent Cloud Notes for spontaneous capture, collaboration & Glow AI assistance** — built with Go 1.26 and Preact 10 (13 MB container image): POSIX atomic file storage + lock-free `UserCache`/`MetaCache` + embedded pure-Go SQLite FTS5 self-healing index + Cloudflare R2 write-behind backup + dynamic Open Graph `/doc/{id}` link previews + SMTP/Resend Magic Link invites + D3 knowledge graph/mindmap + unified Kanban tasks & continuous multi-month calendar + resilient BYOK/OpenRouter Glow AI assistant + MCP Server (`/api/v1/mcp`), ARD v0.91, `llms.txt` & WebMCP + Lighthouse 5×100.
 
 - **線上體驗 Live Demo**：[https://nraft-docs-rebecca.fly.dev](https://nraft-docs-rebecca.fly.dev)
+- **GitHub 儲存庫 Repository**：[https://github.com/gjellerup1857/Nimbus](https://github.com/gjellerup1857/Nimbus)
 - **AI Agent 探索入口**：[`/llms.txt`](https://nraft-docs-rebecca.fly.dev/llms.txt) · [`/.well-known/ard.json`](https://nraft-docs-rebecca.fly.dev/.well-known/ard.json) · [`/.well-known/mcp/server-card.json`](https://nraft-docs-rebecca.fly.dev/.well-known/mcp/server-card.json)
 
 ---
@@ -28,15 +29,15 @@
 - **零肥大框架區塊編輯器**：原生 `contentEditable` + Preact Signals 驅動，專為中文 IME 組字提供防抖保護；支援拖曳排序、行內文字色票與多樣化文字樣式、Page-in-Page 卡片與深層子文件、折疊清單（Toggle）、Callout、程式碼區塊（50KB ReDoS 防護）、表格公式（整表共享快取求值）、Mermaid 圖表、TeX 公式、簡報模式、連結預覽卡片與 4 頁籤大綱／搜尋取代／附件／任務檢查器。
 - **原子化資料夾排序與多視圖同步**：支援側邊欄資料夾上下半區幾何落點拖曳重排，前後端同構嚴格弱序演算法與序列化合併佇列確保跨分頁、檔案總管與行動端順序 100% 一致；支援內文 `#標籤` 全鏈路同步與側邊欄分區垂直拖拉調整。
 - **視覺化關聯探索**：以樹搖優化後的 D3.js (`d3-force` / `d3-hierarchy`) 按需載入即時互動式**雙向連結知識圖譜**與**層級心智圖**。
-- **統一任務看板與行事曆**：自動彙整跨文件待辦事項（SQL 下推篩選），提供多欄拖曳看板（TasksHub Kanban）與雙欄每日筆記時間軸（Calendar Hub）。
-- **AI 原生與 Agentic Web 生態整合**：
-  - **BYOK 與 OpenRouter 免費模型韌性助理**：相容 OpenRouter / Gemini（`x-goog-api-key` Header）/ OpenAI / 本地 Ollama；針對 `openrouter/free` 與 `:free` 模型內建非對話模型淨化、SSE 首包預讀攔截、同模型自癒與跨免費模型智慧備援。
+- **統一任務看板與連續多月行事曆**：自動彙整跨文件待辦事項（SQL 下推篩選），提供多欄拖曳看板（TasksHub Kanban）與雙欄每日筆記時間軸（Calendar Hub），並具備連續多月月曆跨月去重與再次點擊取消選中互動，順暢瀏覽與篩選每日筆記和跨月任務。
+- **Glow AI 助理與 Agentic Web 生態整合**：
+  - **Glow AI 助理（BYOK 與 OpenRouter 免費模型韌性支援）**：相容 OpenRouter / Gemini（`x-goog-api-key` Header）/ OpenAI / 本地 Ollama；針對 `openrouter/free` 與 `:free` 模型內建非對話模型淨化、SSE 首包預讀攔截、同模型自癒與跨免費模型智慧備援。
   - **標準 MCP Server（`/api/v1/mcp`）**：透過 JSON-RPC 2.0 讓外部 AI 編碼代理與桌面客戶端安全檢索與讀寫知識庫。
   - **完整 Agentic Browsing 支援**：提供合規 [`/llms.txt`](frontend/public/llms.txt)、通過 ARD v0.91 零錯誤驗證的 [`/.well-known/ard.json`](frontend/public/.well-known/ard.json)（同步掛載 `/.well-known/ai-catalog.json` 與 MCP Server Card）、Schema.org JSON-LD 與漸進式 **WebMCP**（`navigator.modelContext`）。
 - **插件架構與沙箱擴充**：內建 10+ 官方精選插件與獨立沙箱 **職涯資產庫（Career Asset Vault）**（獨立 `vault.sqlite` + FTS5 + 零幻覺履歷編譯與 ATS 列印，未啟用首屏 0 KB 載入）。
 - **一鍵靜態站點發布與動態 Open Graph 社群預覽**：
   - 全站分享連結與瀏覽器文件網址統一採標準路徑 `/doc/{id}`（含區塊錨點 `/doc/{id}#block={blockId}`，並 100% 向後相容舊 `/#doc=` 與 `/#/share/` 連結）；後端為公開／連結分享文件即時注入 `<title>`、Open Graph（`og:title` / `og:description` / `og:url` / `og:image`）與 Twitter Card 標籤（並以 `doc.UpdatedAt` 防止改名後誤中 `304`），分享至 LINE / Slack / Discord 即刻顯示文件名稱與純文字摘要；私有與已刪除文件嚴格隱藏標題並回傳 `Cache-Control: no-store`。
-  - 單篇筆記或資料夾可一鍵編譯為零外連 CDN、純內聯 CSS 且內建 OG / Twitter 標籤的獨立靜態 HTML（`nraft-render-v3`），支援本機安全公開路由（`os.OpenRoot`）與 Cloudflare R2 全球分發。
+  - 單篇筆記或資料夾可一鍵編譯為零外連 CDN、純內聯 CSS 且內建 OG / Twitter 標籤的獨立靜態 HTML（`nraft-render-v4`），支援本機安全公開路由（`os.OpenRoot`）與 Cloudflare R2 全球分發。
 - **多租戶工作區 Magic Link 郵件邀請（SMTP / Resend 雙通道）**：支援 `MAIL_PROVIDER` 路由（Gmail / 通用 SMTP STARTTLS 587 / TLS 465 與 Resend REST API 自動備援）、RFC 2047 寄件人編碼與 `SMTP_USER` 自動推導、無吞錯真實診斷日誌，以及前端寄信失敗雙主題警告回饋與一鍵複製 Magic Link。
 - **多端 RWD 與雙主題**：淺色（`only light` 鎖定防行動瀏覽器強制反黑）／深色雙主題、6 組強調色與五斷點響應式介面，外移 [`theme-init.js`](frontend/public/theme-init.js) 達成零閃爍並相容嚴格 CSP。
 
@@ -70,7 +71,7 @@ npm install
 npm run dev
 ```
 
-瀏覽器造訪 `http://localhost:5173` 即可註冊工作區體驗區塊編輯、`@` 雙向連結、D3 知識圖譜／心智圖、看板任務、一鍵靜態站發布與 AI 助理。
+瀏覽器造訪 `http://localhost:5173` 即可註冊工作區體驗 Nimbus 的區塊編輯、`@` 雙向連結、D3 知識圖譜／心智圖、看板任務、連續多月行事曆、一鍵靜態站發布與 **Glow** AI 助理。
 
 ---
 
@@ -80,8 +81,8 @@ npm run dev
 
 ### Docker 單容器（前後端合一，映像實測 `13 MB`）
 ```bash
-docker build -t nraft-do .
-docker run -p 8080:8080 -e JWT_SECRET="$(openssl rand -hex 32)" -v nraft_data:/app/data nraft-do
+docker build -t nimbus .
+docker run -p 8080:8080 -e JWT_SECRET="$(openssl rand -hex 32)" -v nimbus_data:/app/data nimbus
 ```
 
 ### Fly.io 一鍵部署（256MB RAM + 持久化磁碟）
@@ -97,8 +98,8 @@ cd frontend && npm test && npm run build
 
 # 後端競態測試、靜態檢查與無 CGO 編譯
 cd backend && go test -race -count=1 ./... && go vet ./...
-CGO_ENABLED=0 go build -ldflags="-w -s" -o nraft-server ./cmd/server/main.go
-./nraft-server
+CGO_ENABLED=0 go build -ldflags="-w -s" -o nimbus-server ./cmd/server/main.go
+./nimbus-server
 ```
 
 ---
@@ -107,3 +108,4 @@ CGO_ENABLED=0 go build -ldflags="-w -s" -o nraft-server ./cmd/server/main.go
 
 - **Author**: [gjellerup1857](https://github.com/gjellerup1857)
 - **Live Demo**: [https://nraft-docs-rebecca.fly.dev](https://nraft-docs-rebecca.fly.dev)
+- **Repository**: [https://github.com/gjellerup1857/Nimbus](https://github.com/gjellerup1857/Nimbus)

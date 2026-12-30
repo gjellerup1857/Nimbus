@@ -113,10 +113,10 @@ function BootShellFallback() {
   return (
     <div class="nui-boot-shell" role="status" aria-live="polite">
       <div class="nui-boot-shell__logo" aria-hidden="true">
-        <img src="/logo.svg" alt="" width="28" height="28" decoding="async" />
+        <img src="/nimbus-icon-192.png" alt="" width="48" height="48" decoding="async" class="nui-boot-shell__logo-img" />
       </div>
       <div class="nui-boot-shell__spinner" aria-hidden="true" />
-      <div class="nui-boot-shell__text">正在載入 Nraft.do 工作區...</div>
+      <div class="nui-boot-shell__text">正在載入 Nimbus 工作區...</div>
     </div>
   );
 }
@@ -400,10 +400,10 @@ function FirstPaintAuthGate({ onAuthenticated }: { onAuthenticated: () => void }
         <div class="nui-auth-card__brand-col">
           <div class="nui-auth-logo-badge">
             <img
-              src="/logo.svg"
-              alt="Nraft.do Logo"
-              width="34"
-              height="34"
+              src="/nimbus-icon-192.png"
+              alt="Nimbus Logo"
+              width="60"
+              height="60"
               decoding="async"
               {...({ fetchpriority: 'high' } as any)}
               class="nui-auth-logo-img"
@@ -412,12 +412,17 @@ function FirstPaintAuthGate({ onAuthenticated }: { onAuthenticated: () => void }
 
           <div class="nui-auth-kicker">
             <span class="nui-auth-kicker__dot" aria-hidden="true" />
-            <span>NRAFT WORKSPACE · KNOWLEDGE ENGINE</span>
+            <span>NIMBUS · 智慧筆記雲</span>
           </div>
 
           <h1 class="nui-auth-title">
-            {isRegisterMode ? '建立 Nraft 帳號' : '歡迎使用 Nraft'}
+            {isRegisterMode ? '建立 Nimbus 帳號' : '歡迎使用 Nimbus'}
           </h1>
+
+          <div class="nui-auth-tagline-group">
+            <p class="nui-auth-positioning">任何想法，都在雲裡。</p>
+            <p class="nui-auth-slogan">智慧筆記雲 —— 隨想、協作、AI 輔助</p>
+          </div>
 
           <div class="nui-auth-subtitle">
             {!showPasswordField ? (
@@ -473,7 +478,7 @@ function FirstPaintAuthGate({ onAuthenticated }: { onAuthenticated: () => void }
                   <path d="M12 2L14.6 9.4L22 12L14.6 14.6L12 22L9.4 14.6L2 12L9.4 9.4L12 2Z" />
                 </svg>
               </span>
-              <span>語意知識圖譜與 AI 深度知識庫協作</span>
+              <span>語意知識圖譜與 Glow AI 深度知識庫協作</span>
             </li>
             <li>
               <span class="nui-auth-highlights__icon" aria-hidden="true">
@@ -684,12 +689,12 @@ function FirstPaintAuthGate({ onAuthenticated }: { onAuthenticated: () => void }
             }}
           >
             <h2 id="nui-boot-legal-dialog-title" style={{ margin: '0 0 12px', fontSize: '1.15rem', fontWeight: 700 }}>
-              {legalModal === 'terms' ? 'Nraft.do 使用條款摘要' : 'Nraft.do 隱私權政策摘要'}
+              {legalModal === 'terms' ? 'Nimbus 使用條款摘要' : 'Nimbus 隱私權政策摘要'}
             </h2>
             {legalModal === 'terms' ? (
               <div style={{ fontSize: '0.88rem', lineHeight: 1.65, color: 'var(--gm-on-surface-variant)' }}>
                 <p style={{ margin: '0 0 10px' }}>
-                  歡迎使用 Nraft.do 知識庫工作空間。您保有自己所建立筆記、附件與工作區資料的完整所有權。
+                  歡迎使用 Nimbus 智慧筆記雲。您保有自己所建立筆記、附件與工作區資料的完整所有權。
                 </p>
                 <p style={{ margin: '0 0 10px' }}>
                   請妥善保管帳號憑證與自訂 AI API 金鑰，並勿透過公開分享頁面發佈違法、侵權或惡意腳本內容。
@@ -698,7 +703,7 @@ function FirstPaintAuthGate({ onAuthenticated }: { onAuthenticated: () => void }
             ) : (
               <div style={{ fontSize: '0.88rem', lineHeight: 1.65, color: 'var(--gm-on-surface-variant)' }}>
                 <p style={{ margin: '0 0 10px' }}>
-                  Nraft.do 採本地優先快取與加密工作區存取設計。我們僅儲存提供登入驗證、筆記同步與您主動設定之協作所需之最小必要資料。
+                  Nimbus 採本地優先快取與加密工作區存取設計。我們僅儲存提供登入驗證、筆記同步與您主動設定之協作所需之最小必要資料。
                 </p>
                 <p style={{ margin: '0 0 10px' }}>
                   您隨時可於工作區設定中匯出完整資料、撤銷公開分享連結或清除本地離線快取。

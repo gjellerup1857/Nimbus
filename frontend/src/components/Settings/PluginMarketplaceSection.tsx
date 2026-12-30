@@ -50,7 +50,7 @@ const SAMPLE_CUSTOM_MANIFEST_JSON = JSON.stringify(
     author: 'DevOps Team',
     category: 'templates',
     icon: 'rocket',
-    description: '於斜線選單提供 /release 插入上線檢核清單，並於 AI 助理提供發版風險評估技能',
+    description: '於斜線選單提供 /release 插入上線檢核清單，並於 Glow AI 提供發版風險評估技能',
     slashCommand: 'release',
     slashTitle: '插入發版上線檢核表',
     templateBlocks: [
@@ -455,7 +455,7 @@ export function PluginMarketplaceSection() {
               </span>
             </div>
             <div class="nraft-plugins-hero__subtitle">
-              零重整熱插拔擴充編輯器微件、`/` 斜線指令、AI 助理快捷技能與外部匯出整合，狀態自動同步至雲端。
+              零重整熱插拔擴充編輯器微件、`/` 斜線指令、Glow 助理技能與外部匯出整合，狀態自動同步至雲端。
             </div>
           </div>
 
@@ -549,7 +549,7 @@ export function PluginMarketplaceSection() {
                       }
                     >
                       <option value="templates">結構範本</option>
-                      <option value="ai">AI 助理技能</option>
+                      <option value="ai">Glow 助理技能</option>
                       <option value="editor">編輯器強化</option>
                       <option value="export">匯出與整合</option>
                     </select>

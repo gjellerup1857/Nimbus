@@ -8,11 +8,13 @@ export interface LineIconProps {
   className?: string;
 }
 
-export interface GeminiSparkleIconProps extends LineIconProps {
+export interface GlowIconProps extends LineIconProps {
   gradient?: boolean;
 }
 
-let geminiSparkleGradSeq = 0;
+export type GeminiSparkleIconProps = GlowIconProps;
+
+let glowIconGradSeq = 0;
 
 function mergeIconClass(classProp?: string, classNameProp?: string): string | undefined {
   const merged = [classNameProp, classProp].filter(Boolean).join(' ').trim();
@@ -47,20 +49,30 @@ function Svg({
 }
 
 /**
- * Gemini 四芒星品牌向量圖示：每個實例配置獨立 <linearGradient> ID，避免同頁多實例 DOM ID 衝突。
+ * Nimbus Glow AI 助理「雲隙星光 · Cloud-Prism Luminary」三層向量品牌圖示：
+ * 每個實例透過 useRef 配置獨立遞增漸層 ID，杜絕同頁多實例 DOM SVG ID 衝突。
  */
-export const GeminiSparkleIcon = ({
+export const GlowIcon = ({
   size = 16,
   strokeWidth = 1.75,
   class: classProp,
   className: classNameProp,
   gradient = true,
-}: GeminiSparkleIconProps) => {
-  const gradIdRef = useRef<string | null>(null);
-  if (!gradIdRef.current) {
-    gradIdRef.current = `gm-sparkle-grad-${++geminiSparkleGradSeq}`;
+}: GlowIconProps) => {
+  const gradIdsRef = useRef<{
+    main: string;
+    core: string;
+    spark: string;
+  } | null>(null);
+  if (!gradIdsRef.current) {
+    const seq = ++glowIconGradSeq;
+    gradIdsRef.current = {
+      main: `glow-main-grad-${seq}`,
+      core: `glow-core-grad-${seq}`,
+      spark: `glow-spark-grad-${seq}`,
+    };
   }
-  const gradId = gradIdRef.current;
+  const { main: glowMainGradId, core: glowCoreGradId, spark: glowSparkGradId } = gradIdsRef.current;
   const resolvedClass = mergeIconClass(classProp, classNameProp);
 
   return (
@@ -69,30 +81,64 @@ export const GeminiSparkleIcon = ({
       height={size}
       viewBox="0 0 24 24"
       fill="none"
+      data-icon="glow"
       class={resolvedClass}
       aria-hidden="true"
       style={{ display: 'inline-block', flexShrink: 0, verticalAlign: 'middle' }}
     >
       {gradient && (
         <defs>
-          <linearGradient id={gradId} x1="2" y1="2" x2="22" y2="22" gradientUnits="userSpaceOnUse">
-            <stop offset="0%" stop-color="#4285F4" />
-            <stop offset="50%" stop-color="#9B72CB" />
-            <stop offset="100%" stop-color="#D96570" />
+          <linearGradient id={glowMainGradId} x1="2.1" y1="2.4" x2="20.3" y2="20.6" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stop-color="#68B8F8" />
+            <stop offset="50%" stop-color="#9389F6" />
+            <stop offset="100%" stop-color="#C084FC" />
+          </linearGradient>
+          <radialGradient id={glowCoreGradId} cx="11.2" cy="11.5" r="4.1" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stop-color="#FFFDF7" stop-opacity="0.88" />
+            <stop offset="52%" stop-color="#FDE68A" stop-opacity="0.38" />
+            <stop offset="100%" stop-color="#C084FC" stop-opacity="0" />
+          </radialGradient>
+          <linearGradient id={glowSparkGradId} x1="15.9" y1="2.6" x2="21.3" y2="8" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stop-color="#FDE68A" />
+            <stop offset="52%" stop-color="#F9A8D4" />
+            <stop offset="100%" stop-color="#C084FC" />
           </linearGradient>
         </defs>
       )}
+      {/* 1. 主星光核（柔和有機弧線四芒星） */}
       <path
-        d="M12 2C12.7 7.1 16.9 11.3 22 12C16.9 12.7 12.7 16.9 12 22C11.3 16.9 7.1 12.7 2 12C7.1 11.3 11.3 7.1 12 2Z"
-        fill={gradient ? `url(#${gradId})` : 'none'}
+        d="M11.2 2.4C12.08 7.5 15.2 10.62 20.3 11.5C15.2 12.38 12.08 15.5 11.2 20.6C10.32 15.5 7.2 12.38 2.1 11.5C7.2 10.62 10.32 7.5 11.2 2.4Z"
+        fill={gradient ? `url(#${glowMainGradId})` : 'none'}
         stroke={gradient ? 'none' : 'currentColor'}
         stroke-width={gradient ? undefined : strokeWidth}
         stroke-linecap="round"
         stroke-linejoin="round"
       />
+      {/* 2. 琉璃暖晨光內核（僅彩色漸層模式） */}
+      {gradient && <circle cx="11.2" cy="11.5" r="4.1" fill={`url(#${glowCoreGradId})`} />}
+      {/* 3. 右上靈感微星（伴星） */}
+      <path
+        d="M18.6 2.6C18.92 4.22 19.68 4.98 21.3 5.3C19.68 5.62 18.92 6.38 18.6 8C18.28 6.38 17.52 5.62 15.9 5.3C17.52 4.98 18.28 4.22 18.6 2.6Z"
+        fill={gradient ? `url(#${glowSparkGradId})` : 'none'}
+        stroke={gradient ? 'none' : 'currentColor'}
+        stroke-width={gradient ? undefined : strokeWidth}
+        stroke-linecap="round"
+        stroke-linejoin="round"
+      />
+      {/* 4. 左下天青微光露點 */}
+      <circle
+        cx="5.2"
+        cy="18.3"
+        r="1.15"
+        fill={gradient ? '#7DD3FC' : 'currentColor'}
+        opacity={gradient ? '0.85' : '0.9'}
+      />
     </svg>
   );
 };
+
+/** 向後相容別名：指向 Nimbus GlowIcon */
+export const GeminiSparkleIcon = GlowIcon;
 
 export const CalendarIcon = (p: LineIconProps) => (
   <Svg {...p}>
@@ -760,8 +806,11 @@ const ICON_MAP: Record<string, (p: LineIconProps) => VNode> = {
   history: HistoryIcon,
   'at-sign': AtSignIcon,
   'square-pen': SquarePenIcon,
-  'gemini-sparkle': GeminiSparkleIcon,
+  glow: GlowIcon,
+  'gemini-sparkle': GlowIcon,
 };
+
+export const LINE_ICON_MAP = ICON_MAP;
 
 /**
  * 將圖示名稱（語意鍵名或舊式表情符號系統鍵）統一渲染為線段式 SVG 圖示。

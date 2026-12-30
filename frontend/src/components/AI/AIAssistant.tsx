@@ -93,7 +93,7 @@ import { getActiveAIPluginSkills, pendingAISkillPrompt } from '../../state/plugi
 import {
   LineIcon,
   SettingsIcon,
-  GeminiSparkleIcon,
+  GlowIcon,
   SquarePenIcon,
   MaximizeIcon,
   MinimizeIcon,
@@ -1980,7 +1980,7 @@ export function AIAssistant() {
     // 若當前未打開文件，自動建立一篇新文件並寫入 AI 內容，同步更新 workspaceMeta 與 openTabs
     try {
       const wsId = currentWorkspaceId.value || 'ws-default';
-      const created = await ApiService.quickCreateDoc(wsId, 'AI 助理生成筆記');
+      const created = await ApiService.quickCreateDoc(wsId, 'Glow 生成筆記');
       const fullDoc: Document = {
         ...created,
         blocks: newBlocks,
@@ -2004,7 +2004,7 @@ export function AIAssistant() {
               id: finalDoc.id,
               workspaceId: finalDoc.workspaceId || wsId,
               folderId: normalizeFolderId(finalDoc.folderId),
-              title: finalDoc.title || 'AI 助理生成筆記',
+              title: finalDoc.title || 'Glow 生成筆記',
               createdAt: finalDoc.createdAt || Date.now(),
               updatedAt: finalDoc.updatedAt || Date.now(),
               isPublic: finalDoc.isPublic,
@@ -2019,7 +2019,7 @@ export function AIAssistant() {
       if (!openTabs.value.some((t) => t.id === tabId)) {
         const newTab: AppTab = {
           id: tabId,
-          title: finalDoc.title || 'AI 助理生成筆記',
+          title: finalDoc.title || 'Glow 生成筆記',
           type: 'doc',
           docId: finalDoc.id,
           closable: true,
@@ -2169,7 +2169,7 @@ export function AIAssistant() {
               <div class="nraft-ai-shimmer-line nraft-ai-shimmer-line--md" />
               <div class="nraft-ai-shimmer-line nraft-ai-shimmer-line--sm" />
             </div>
-            <span class="nraft-ai-assistant__thinking-label">助理正在思考與撰寫...</span>
+            <span class="nraft-ai-assistant__thinking-label">Glow 正在思考與撰寫...</span>
           </div>
         );
       }
@@ -2525,7 +2525,7 @@ export function AIAssistant() {
             playUISound('click');
             showAISidebar.value = false;
           }}
-          aria-label="點擊關閉助理"
+          aria-label="點擊關閉 Glow"
         />
       )}
       <aside
@@ -2533,7 +2533,7 @@ export function AIAssistant() {
         class={`nraft-ai-assistant ${isDraggingImage ? 'is-drag-over' : ''} ${
           isExpandedDesktop ? 'nraft-ai-assistant--expanded' : ''
         } ${effectivePinned ? 'is-pinned' : ''}`}
-        aria-label="助理面板"
+        aria-label="Glow 面板"
         onTouchStart={handleTouchStart}
         onTouchEnd={handleTouchEnd}
         onTouchCancel={handleTouchCancel}
@@ -2572,7 +2572,7 @@ export function AIAssistant() {
               startSidebarResize(e as any, 'right', aiSidebarWidth, 300, maxDrawerWidth);
             }}
             onDblClick={() => (aiSidebarWidth.value = DEFAULT_AI_SIDEBAR_WIDTH)}
-            title="拖曳伸縮助理寬度（雙擊恢復默認寬度）"
+            title="拖曳伸縮 Glow 寬度（雙擊恢復默認寬度）"
           />
         )}
 
@@ -2580,8 +2580,8 @@ export function AIAssistant() {
       <div class="nraft-ai-assistant__header">
         <div class="nraft-ai-assistant__header-top">
           <div class="nraft-ai-assistant__brand">
-            <GeminiSparkleIcon size={18} class="nraft-ai-assistant__brand-sparkle" />
-            <span class="nraft-ai-assistant__title">助理</span>
+            <GlowIcon size={18} class="nraft-ai-assistant__brand-sparkle" />
+            <span class="nraft-ai-assistant__title">Glow</span>
 
             {recentFiveConversations.length > 0 && (
               <div ref={recentConvWrapRef} class="nraft-ai-assistant__conv-pill-wrap">
@@ -2727,8 +2727,8 @@ export function AIAssistant() {
             <button
               type="button"
               class="nraft-ai-assistant__icon-btn"
-              title="關閉助理面板"
-              aria-label="關閉助理面板"
+              title="關閉 Glow 面板"
+              aria-label="關閉 Glow 面板"
               onClick={() => {
                 playUISound('click');
                 showAISidebar.value = false;
@@ -2909,7 +2909,7 @@ export function AIAssistant() {
                 <MessageSquareIcon size={32} />
                 <div class="nraft-ai-history__empty-title">尚無對話紀錄</div>
                 <p class="nraft-ai-history__empty-desc">
-                  與助理開始對話後會自動保存紀錄，超過 {AI_CONVERSATION_RETENTION_DAYS} 天未開啟的紀錄將自動清理。
+                  與 Glow 開始對話後會自動保存紀錄，超過 {AI_CONVERSATION_RETENTION_DAYS} 天未開啟的紀錄將自動清理。
                 </p>
                 <button
                   type="button"
@@ -3090,8 +3090,8 @@ export function AIAssistant() {
                         }`}
                       >
                         <div class="nraft-ai-assistant__msg-identity">
-                          <GeminiSparkleIcon size={16} class="nraft-ai-assistant__msg-sparkle" />
-                          <span class="nraft-ai-assistant__msg-author">助理</span>
+                          <GlowIcon size={16} class="nraft-ai-assistant__msg-sparkle" />
+                          <span class="nraft-ai-assistant__msg-author">Glow</span>
                         </div>
                         <span class="nraft-ai-assistant__msg-time">{m.timestamp}</span>
                       </div>
@@ -3114,7 +3114,7 @@ export function AIAssistant() {
                     {isWelcome && isOnlyWelcome ? (
                       <div class="nraft-ai-welcome">
                         <div class="nraft-ai-welcome__sparkle" aria-hidden="true">
-                          <GeminiSparkleIcon size={38} />
+                          <GlowIcon size={38} />
                         </div>
                         <h2 class="nraft-ai-welcome__greeting">{welcomeGreetingTitle}</h2>
                         <p class="nraft-ai-welcome__subtitle">{welcomeSubtitle}</p>
@@ -3420,7 +3420,7 @@ export function AIAssistant() {
                 )}
 
                 <label for={promptInputId} class="nraft-ai-assistant__file-input-hidden">
-                  向助理提問或輸入寫作指令
+                  向 Glow 提問或輸入寫作指令
                 </label>
                 <textarea
                   ref={textareaRef}
@@ -3430,7 +3430,7 @@ export function AIAssistant() {
                   placeholder={
                     pendingImages.length > 0
                       ? '輸入圖片分析指示，或直接按 Enter 送出...'
-                      : '向助理提問，或輸入指令... (Enter 發送 / 支援貼上或拖放圖片)'
+                      : '向 Glow 提問，或輸入指令... (Enter 發送 / 支援貼上或拖放圖片)'
                   }
                   aria-describedby={imageError ? imageErrorId : undefined}
                   value={prompt}

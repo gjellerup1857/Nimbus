@@ -268,6 +268,12 @@ func TestStaticFileHandler_DiscoveryCachingHiddenFilesAndSymlinkEscape(t *testin
 	writeTestFile(staticDir, "assets/app-abc123.js", "console.log('ok');")
 	writeTestFile(staticDir, "theme-init.js", "window.__theme='light';")
 	writeTestFile(staticDir, "logo.svg", "<svg></svg>")
+	writeTestFile(staticDir, "logo.png", "png-logo")
+	writeTestFile(staticDir, "apple-touch-icon.png", "png-apple")
+	writeTestFile(staticDir, "favicon-32x32.png", "png-32")
+	writeTestFile(staticDir, "favicon-16x16.png", "png-16")
+	writeTestFile(staticDir, "nimbus-icon-192.png", "png-192")
+	writeTestFile(staticDir, "nimbus-icon-512.png", "png-512")
 	writeTestFile(staticDir, "robots.txt", "User-agent: *\nAllow: /\n")
 	writeTestFile(staticDir, "llms.txt", "# Nraft.do\n")
 	writeTestFile(staticDir, ".well-known/ard.json", `{"version":"1.0"}`)
@@ -307,8 +313,17 @@ func TestStaticFileHandler_DiscoveryCachingHiddenFilesAndSymlinkEscape(t *testin
 		t.Errorf("/assets/* 快取設定不符: code=%d cc=%q", assetRec.Code, assetRec.Header().Get("Cache-Control"))
 	}
 
-	// 3. /theme-init.js 與 /logo.svg 應設定 86400s 快取
-	for _, p := range []string{"/theme-init.js", "/logo.svg"} {
+	// 3. /theme-init.js、/logo.svg 與 Nimbus 多尺寸圖示應設定 86400s 快取
+	for _, p := range []string{
+		"/theme-init.js",
+		"/logo.svg",
+		"/logo.png",
+		"/apple-touch-icon.png",
+		"/favicon-32x32.png",
+		"/favicon-16x16.png",
+		"/nimbus-icon-192.png",
+		"/nimbus-icon-512.png",
+	} {
 		r2 := httptest.NewRecorder()
 		h.ServeHTTP(r2, httptest.NewRequest(http.MethodGet, p, nil))
 		if r2.Code != http.StatusOK || r2.Header().Get("Cache-Control") != "public, max-age=86400" {
@@ -389,21 +404,21 @@ func TestStaticFileHandler_DocPreviewMetaInjectionAndPrivacy(t *testing.T) {
     <meta charset="UTF-8" />
     <meta
       name="description"
-      content="Nraft.do 預設描述"
+      content="Nimbus 預設描述"
     />
-    <meta property="og:title" content="Nraft.do - 知識庫" />
+    <meta property="og:title" content="Nimbus — 智慧筆記雲" />
     <meta
       property="og:description"
-      content="Nraft.do 預設 OG 描述"
+      content="Nimbus 預設 OG 描述"
     />
     <meta property="og:type" content="website" />
     <meta name="twitter:card" content="summary" />
-    <meta name="twitter:title" content="Nraft.do - 知識庫" />
+    <meta name="twitter:title" content="Nimbus — 智慧筆記雲" />
     <meta
       name="twitter:description"
-      content="Nraft.do 預設 Twitter 描述"
+      content="Nimbus 預設 Twitter 描述"
     />
-    <title>Nraft.do - 知識庫</title>
+    <title>Nimbus — 智慧筆記雲</title>
   </head>
   <body><div id="app"></div></body>
 </html>`
@@ -472,11 +487,11 @@ func TestStaticFileHandler_DocPreviewMetaInjectionAndPrivacy(t *testing.T) {
 	}
 	body := pubRec.Body.String()
 	for _, want := range []string{
-		`<title>LINE 分享文件標題 - Nraft.do</title>`,
+		`<title>LINE 分享文件標題 - Nimbus</title>`,
 		`<meta property="og:title" content="LINE 分享文件標題" />`,
 		`<meta property="og:description" content="重點內容 供 LINE 卡片顯示。" />`,
 		`<meta property="og:type" content="article" />`,
-		`<meta property="og:site_name" content="Nraft.do" />`,
+		`<meta property="og:site_name" content="Nimbus" />`,
 		`<meta property="og:url" content="https://nraft.do/doc/doc-public-view" />`,
 		`<meta property="og:image" content="https://nraft.do/logo.png" />`,
 		`<meta name="twitter:title" content="LINE 分享文件標題" />`,
@@ -537,8 +552,8 @@ func TestStaticFileHandler_DocPreviewMetaInjectionAndPrivacy(t *testing.T) {
 			t.Errorf("%s Cache-Control 應為 no-store，實際 %q", tc.url, cc)
 		}
 		gotBody := rec.Body.String()
-		if !strings.Contains(gotBody, `<title>Nraft.do - 知識庫</title>`) {
-			t.Errorf("%s 應回傳預設標題 'Nraft.do - 知識庫'", tc.url)
+		if !strings.Contains(gotBody, `<title>Nimbus — 智慧筆記雲</title>`) {
+			t.Errorf("%s 應回傳預設標題 'Nimbus — 智慧筆記雲'", tc.url)
 		}
 		if strings.Contains(gotBody, tc.forbiddenText) {
 			t.Fatalf("嚴重隱私外洩：%s 回應竟包含 %q", tc.url, tc.forbiddenText)

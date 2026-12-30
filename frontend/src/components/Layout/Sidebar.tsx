@@ -383,7 +383,7 @@ export function Sidebar({
       );
       const backupPayload = {
         exportedAt: new Date().toISOString(),
-        app: 'Nraft.do',
+        app: 'Nimbus',
         workspaceId: wsId,
         workspaceName: currentWsObj?.name || workspaceMeta.value?.name || '我的工作區',
         folders: folders || [],
@@ -1307,7 +1307,7 @@ export function Sidebar({
             onClick={(e) => e.stopPropagation()}
           >
             <div class="nraft-desktop-app-modal__header">
-              <h3 class="nraft-desktop-app-modal__title">安裝 Nraft.do 電腦桌面版</h3>
+              <h3 class="nraft-desktop-app-modal__title">安裝 Nimbus 電腦桌面版</h3>
               <button
                 type="button"
                 class="nraft-desktop-app-modal__close"
@@ -1318,10 +1318,10 @@ export function Sidebar({
               </button>
             </div>
             <p class="nraft-desktop-app-modal__desc">
-              將 Nraft.do 安裝為獨立桌面視窗應用程式，獲得無網址列專注寫作與離線快取體驗：
+              將 Nimbus 安裝為獨立桌面視窗應用程式，獲得無網址列專注寫作與離線快取體驗：
             </p>
             <ul class="nraft-desktop-app-modal__list">
-              <li><strong>Chrome / Edge (macOS・Windows)：</strong>點擊網址列右側「安裝」圖示，或選單「儲存並分享 → 安裝 Nraft.do」。</li>
+              <li><strong>Chrome / Edge (macOS・Windows)：</strong>點擊網址列右側「安裝」圖示，或選單「儲存並分享 → 安裝 Nimbus」。</li>
               <li><strong>Safari (macOS)：</strong>選單「檔案 → 加入 Dock」。</li>
             </ul>
             <div class="nraft-desktop-app-modal__actions">
@@ -1331,7 +1331,7 @@ export function Sidebar({
                 onClick={() => {
                   const url = window.location.origin;
                   navigator.clipboard?.writeText(url).then(() => {
-                    toastMessage.value = { text: '已複製 Nraft.do 桌面安裝網址', url };
+                    toastMessage.value = { text: '已複製 Nimbus 桌面安裝網址', url };
                   }).catch(() => {});
                 }}
               >

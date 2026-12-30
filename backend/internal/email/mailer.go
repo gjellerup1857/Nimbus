@@ -20,7 +20,7 @@ import (
 	"time"
 )
 
-const defaultFromAddress = "Nraft.do 團隊 <invitations@nraft.do>"
+const defaultFromAddress = "Nimbus 團隊 <invitations@nraft.do>"
 
 type Mailer struct {
 	Provider     string
@@ -105,7 +105,7 @@ func (m *Mailer) resolveSMTPFrom() string {
 		}
 		if u := strings.TrimSpace(m.SMTPUser); u != "" {
 			if safeUser, err := parseSafeRecipientEmail(u); err == nil {
-				return fmt.Sprintf("Nraft.do 團隊 <%s>", safeUser)
+				return fmt.Sprintf("Nimbus 團隊 <%s>", safeUser)
 			}
 		}
 	}
@@ -196,7 +196,7 @@ func isLoopbackSMTPHost(host string) bool {
 	return false
 }
 
-// BuildInviteEmailHTML 渲染符合 Nraft.do 設計美學的響應式 HTML 郵件
+// BuildInviteEmailHTML 渲染符合 Nimbus 設計美學的響應式 HTML 郵件
 func BuildInviteEmailHTML(data InviteEmailData) (string, string) {
 	roleLabel := "可編輯修改 (Editor)"
 	if data.Role == "viewer" {
@@ -212,7 +212,7 @@ func BuildInviteEmailHTML(data InviteEmailData) (string, string) {
 		rawWs = "團隊工作區"
 	}
 
-	subject := fmt.Sprintf("%s 邀請你加入 Nraft.do 工作區「%s」", rawInviter, rawWs)
+	subject := fmt.Sprintf("%s 邀請你加入 Nimbus 工作區「%s」", rawInviter, rawWs)
 
 	inviterDisplay := html.EscapeString(rawInviter)
 	wsDisplay := html.EscapeString(rawWs)
@@ -239,16 +239,16 @@ func BuildInviteEmailHTML(data InviteEmailData) (string, string) {
               <table role="presentation" border="0" cellpadding="0" cellspacing="0" align="center">
                 <tr>
                   <td style="vertical-align: middle;">
-                    <div style="width: 36px; height: 36px; background: linear-gradient(135deg, #10b981 0%%, #059669 100%%); border-radius: 9px; display: inline-block; line-height: 36px; text-align: center; color: #ffffff; font-weight: bold; font-size: 20px;">
+                    <div style="width: 36px; height: 36px; background: linear-gradient(135deg, #68B8F8 0%%, #9389F6 52%%, #C084FC 100%%); border-radius: 9px; display: inline-block; line-height: 36px; text-align: center; color: #ffffff; font-weight: bold; font-size: 20px;">
                       N
                     </div>
                   </td>
                   <td style="vertical-align: middle; padding-left: 12px;">
-                    <span style="font-size: 20px; font-weight: 700; letter-spacing: -0.5px; color: #f8fafc;">Nraft.do</span>
+                    <span style="font-size: 20px; font-weight: 700; letter-spacing: -0.5px; color: #f8fafc;">Nimbus</span>
                   </td>
                 </tr>
               </table>
-              <div style="display: inline-block; margin-top: 14px; font-size: 12px; font-weight: 600; color: #10b981; background: rgba(16, 185, 129, 0.12); border: 1px solid rgba(16, 185, 129, 0.25); padding: 4px 12px; border-radius: 20px;">
+              <div style="display: inline-block; margin-top: 14px; font-size: 12px; font-weight: 600; color: #93c5fd; background: rgba(147, 137, 246, 0.16); border: 1px solid rgba(147, 137, 246, 0.35); padding: 4px 12px; border-radius: 20px;">
                 👥 團隊協作空間邀請
               </div>
             </td>
@@ -261,7 +261,7 @@ func BuildInviteEmailHTML(data InviteEmailData) (string, string) {
                 你已受邀加入協同工作區
               </h1>
               <p style="margin: 0 0 24px 0; font-size: 15px; line-height: 1.6; color: #8b949e;">
-                <strong style="color: #f8fafc;">%s</strong> 邀請你一起在 Nraft.do 共同編輯、組織筆記並協同規劃。
+                <strong style="color: #f8fafc;">%s</strong> 邀請你一起在 Nimbus 共同編輯、組織筆記並協同規劃。
               </p>
 
               <!-- 工作區資訊卡片 -->
@@ -282,7 +282,7 @@ func BuildInviteEmailHTML(data InviteEmailData) (string, string) {
               <!-- Magic Link 核心行動按鈕 (CTA) -->
               <table role="presentation" border="0" cellpadding="0" cellspacing="0" align="center" style="margin: 0 auto 16px auto;">
                 <tr>
-                  <td align="center" style="border-radius: 10px; background: #10b981; box-shadow: 0 4px 16px rgba(16, 185, 129, 0.35);">
+                  <td align="center" style="border-radius: 10px; background-color: #9389F6; background: linear-gradient(135deg, #68B8F8 0%%, #9389F6 52%%, #C084FC 100%%); box-shadow: 0 4px 16px rgba(147, 137, 246, 0.38);">
                     <a href="%s" target="_blank" style="display: inline-block; padding: 14px 36px; font-size: 16px; font-weight: 600; color: #ffffff; text-decoration: none; border-radius: 10px; letter-spacing: 0.2px;">
                       立即進入工作區 ➔
                     </a>
@@ -309,10 +309,10 @@ func BuildInviteEmailHTML(data InviteEmailData) (string, string) {
           <tr>
             <td style="padding: 20px 32px; background-color: #0d1117; border-top: 1px solid #21262d; text-align: center;">
               <p style="margin: 0 0 6px 0; font-size: 12px; color: #484f58;">
-                本邀請信由 Nraft.do 系統自動寄發。如果您不認識邀請者或未預期此信件，請直接忽略。
+                本邀請信由 Nimbus 系統自動寄發。如果您不認識邀請者或未預期此信件，請直接忽略。
               </p>
               <p style="margin: 0; font-size: 12px; color: #484f58;">
-                © 2026 Nraft.do. 極致流暢的知識庫與雙向卡片筆記編輯器.
+                © 2026 Nimbus · 任何想法，都在雲裡。智慧筆記雲 —— 隨想、協作、AI 輔助
               </p>
             </td>
           </tr>

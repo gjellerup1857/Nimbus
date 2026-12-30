@@ -947,7 +947,7 @@ export function FileExplorer({
             )}
           </div>
 
-          {/* 右側：手機端展示「取得 Nraft Plus」與「···」；桌面端展示排序膠囊與視圖切換器 */}
+          {/* 右側：手機端展示「取得 Nimbus Plus」與「···」；桌面端展示排序膠囊與視圖切換器 */}
           <div class="nui-view-header-right">
             {isTrashView && currentDocs.length > 0 && (
               <button
@@ -980,11 +980,11 @@ export function FileExplorer({
             )}
             {isMobile.value ? (
               <div class="nui-mobile-view-actions">
-                <button type="button" class="nui-mobile-plus-pill-btn" title="取得 Nraft Plus" aria-label="取得 Nraft Plus">
+                <button type="button" class="nui-mobile-plus-pill-btn" title="取得 Nimbus Plus" aria-label="取得 Nimbus Plus">
                   <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
                     <path d="M2 4l3 12h14l3-12-6 7-4-7-4 7-6-7zm3 16h14" />
                   </svg>
-                  <span>取得 Nraft Plus</span>
+                  <span>取得 Nimbus Plus</span>
                 </button>
                 <button
                   type="button"

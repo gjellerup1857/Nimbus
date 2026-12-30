@@ -880,7 +880,7 @@ func setOpenRouterHeaders(req *http.Request, r *http.Request) {
 		}
 	}
 	req.Header.Set("HTTP-Referer", referer)
-	req.Header.Set("X-Title", "Nraft.do")
+	req.Header.Set("X-Title", "Nimbus")
 }
 
 const (
@@ -1759,7 +1759,7 @@ func (h *AIHandler) StreamChat(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 2. 構建 System Prompt、多輪對話歷史與當前使用者提問
-	actionSystemPrompt := "你是 Nraft.do 知識庫的專業 AI 寫作與分析助理。請一律使用繁體中文清晰回答，善用 Markdown 標題與清單結構。"
+	actionSystemPrompt := "你是 Nimbus 智慧筆記雲的專屬 AI 助理 Glow，擅長寫作、整理與知識分析。請一律使用繁體中文清晰回答，善用 Markdown 標題與清單結構。"
 	switch req.Action {
 	case "summarize":
 		actionSystemPrompt = "你是專業的文字摘要助理。請將使用者提供的內容精確提煉為結構化核心要點與關鍵結論，條理分明。"

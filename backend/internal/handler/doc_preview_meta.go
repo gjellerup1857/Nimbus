@@ -16,7 +16,7 @@ import (
 
 const (
 	defaultDocPreviewTitle       = "未命名頁面"
-	defaultDocPreviewDescription = "透過 Nraft.do 分享的文件"
+	defaultDocPreviewDescription = "透過 Nimbus 智慧筆記雲分享的文件"
 	maxDocPreviewTitleRunes      = 120
 	maxDocPreviewDescRunes       = 160
 )
@@ -199,14 +199,14 @@ func InjectPublicDocPreviewMeta(indexHTML []byte, meta *PublicDocPreviewMeta) []
 		}
 	}
 
-	applyTag(reHTMLTitle, `<title>`+escTitle+` - Nraft.do</title>`)
+	applyTag(reHTMLTitle, `<title>`+escTitle+` - Nimbus</title>`)
 	applyTag(reMetaDescription, `<meta name="description" content="`+escDesc+`" />`)
 	applyTag(reMetaOGTitle, `<meta property="og:title" content="`+escTitle+`" />`)
 	applyTag(reMetaOGDescription, `<meta property="og:description" content="`+escDesc+`" />`)
 	applyTag(reMetaOGType, `<meta property="og:type" content="article" />`)
 	applyTag(reMetaTwitterTitle, `<meta name="twitter:title" content="`+escTitle+`" />`)
 	applyTag(reMetaTwitterDescription, `<meta name="twitter:description" content="`+escDesc+`" />`)
-	applyTag(reMetaOGSiteName, `<meta property="og:site_name" content="Nraft.do" />`)
+	applyTag(reMetaOGSiteName, `<meta property="og:site_name" content="Nimbus" />`)
 
 	if escCanonical != "" {
 		applyTag(reMetaOGURL, `<meta property="og:url" content="`+escCanonical+`" />`)
@@ -560,7 +560,7 @@ func renderPublishSocialMetaTags(doc model.Document) string {
 	sb.WriteString(`  <meta property="og:title" content="` + escTitle + `">` + "\n")
 	sb.WriteString(`  <meta property="og:description" content="` + escDesc + `">` + "\n")
 	sb.WriteString(`  <meta property="og:type" content="article">` + "\n")
-	sb.WriteString(`  <meta property="og:site_name" content="Nraft.do">` + "\n")
+	sb.WriteString(`  <meta property="og:site_name" content="Nimbus">` + "\n")
 	sb.WriteString(`  <meta name="twitter:card" content="summary">` + "\n")
 	sb.WriteString(`  <meta name="twitter:title" content="` + escTitle + `">` + "\n")
 	sb.WriteString(`  <meta name="twitter:description" content="` + escDesc + `">`)

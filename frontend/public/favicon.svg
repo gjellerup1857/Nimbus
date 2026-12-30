@@ -1,22 +1,49 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" fill="none">
   <defs>
-    <linearGradient id="n-left" x1="48" y1="16" x2="66" y2="244" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FFC796"/>
-      <stop offset="52%" stop-color="#FF9196"/>
-      <stop offset="100%" stop-color="#FF6596"/>
+    <linearGradient id="nimbus-fav-bg" x1="20" y1="12" x2="236" y2="244" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="56%" stop-color="#F7F9FD" />
+      <stop offset="100%" stop-color="#EDF1FA" />
     </linearGradient>
-    <linearGradient id="n-diag" x1="88" y1="68" x2="216" y2="232" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#B8ECFF" stop-opacity="0.18"/>
-      <stop offset="45%" stop-color="#5CD6FF" stop-opacity="0.88"/>
-      <stop offset="100%" stop-color="#1E96FC"/>
+    <radialGradient id="nimbus-fav-halo" cx="50%" cy="48%" r="44%">
+      <stop offset="0%" stop-color="#FFF9EB" stop-opacity="0.9" />
+      <stop offset="65%" stop-color="#E6EEFA" stop-opacity="0.35" />
+      <stop offset="100%" stop-color="#EDF1FA" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="nimbus-fav-body" x1="58" y1="54" x2="198" y2="200" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#89C4E1" />
+      <stop offset="52%" stop-color="#A5B4E0" />
+      <stop offset="100%" stop-color="#B598D6" />
     </linearGradient>
-    <linearGradient id="n-right" x1="212" y1="12" x2="188" y2="244" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#A65BFF"/>
-      <stop offset="52%" stop-color="#755CFF"/>
-      <stop offset="100%" stop-color="#1698FA"/>
+    <linearGradient id="nimbus-fav-sheen" x1="64" y1="52" x2="184" y2="180" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.72" />
+      <stop offset="38%" stop-color="#E0F2FE" stop-opacity="0.22" />
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.06" />
     </linearGradient>
+    <linearGradient id="nimbus-fav-rim" x1="60" y1="56" x2="196" y2="200" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.88" />
+      <stop offset="50%" stop-color="#C7D2FE" stop-opacity="0.52" />
+      <stop offset="100%" stop-color="#F5D0FE" stop-opacity="0.64" />
+    </linearGradient>
+    <filter id="nimbus-fav-shadow" x="-16%" y="-14%" width="132%" height="136%" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="8" stdDeviation="9" flood-color="#7C94BE" flood-opacity="0.24" />
+    </filter>
   </defs>
-  <path d="M98 62L232 184C246 198 246 220 232 234C218 248 194 248 180 234L76 132Z" fill="url(#n-diag)"/>
-  <path d="M202 8L250 56C212 96 212 158 236 196C247 212 242 234 224 243C206 252 184 244 174 226C140 162 146 72 202 8Z" fill="url(#n-right)"/>
-  <path d="M24 24C40 10 64 12 78 28C114 78 118 168 62 248L8 198C46 154 44 96 18 64C7 50 10 34 24 24Z" fill="url(#n-left)"/>
+
+  <rect x="6" y="6" width="244" height="244" rx="58" fill="url(#nimbus-fav-bg)" stroke="#E4EAF5" stroke-width="2" />
+  <circle cx="128" cy="128" r="96" fill="url(#nimbus-fav-halo)" />
+
+  <g filter="url(#nimbus-fav-shadow)">
+    <path
+      d="M72 62H96C104 62 110.8 66.2 114.6 73.2L156.4 148.6V72C156.4 66.5 160.9 62 166.4 62H184C189.5 62 194 66.5 194 72V184C194 189.5 189.5 194 184 194H160.2C152.2 194 145.4 189.8 141.6 182.8L99.6 107.4V184C99.6 189.5 95.1 194 89.6 194H72C66.5 194 62 189.5 62 184V72C62 66.5 66.5 62 72 62Z"
+      fill="url(#nimbus-fav-body)"
+    />
+    <path
+      d="M72 62H96C104 62 110.8 66.2 114.6 73.2L156.4 148.6V72C156.4 66.5 160.9 62 166.4 62H184C189.5 62 194 66.5 194 72V184C194 189.5 189.5 194 184 194H160.2C152.2 194 145.4 189.8 141.6 182.8L99.6 107.4V184C99.6 189.5 95.1 194 89.6 194H72C66.5 194 62 189.5 62 184V72C62 66.5 66.5 62 72 62Z"
+      fill="url(#nimbus-fav-sheen)"
+      stroke="url(#nimbus-fav-rim)"
+      stroke-width="3"
+      stroke-linejoin="round"
+    />
+  </g>
 </svg>

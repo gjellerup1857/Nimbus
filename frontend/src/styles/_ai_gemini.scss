@@ -890,8 +890,16 @@
       width: 56px;
       height: 56px;
       border-radius: var(--gm-radius-xl, 20px);
-      background: var(--gm-surface-container-low);
-      box-shadow: 0 0 0 1px var(--gm-outline-variant);
+      background:
+        radial-gradient(
+          circle at 30% 25%,
+          color-mix(in oklab, var(--gm-primary-container) 56%, transparent),
+          transparent 68%
+        ),
+        var(--gm-surface-container-low);
+      box-shadow:
+        0 0 0 1px color-mix(in oklab, var(--gm-primary) 16%, var(--gm-outline-variant)),
+        0 8px 20px color-mix(in oklab, var(--gm-primary) 12%, transparent);
     }
 
     &__greeting {
@@ -2146,10 +2154,18 @@
   height: 44px;
   padding: 0 18px 0 14px;
   border-radius: var(--gm-radius-pill, 9999px);
-  border: 1px solid var(--gm-outline-variant);
-  background: var(--gm-surface-elevated);
+  border: 1px solid color-mix(in oklab, var(--gm-primary) 20%, var(--gm-outline-variant));
+  background:
+    linear-gradient(
+      135deg,
+      color-mix(in oklab, var(--gm-surface-elevated) 92%, var(--gm-primary-container)) 0%,
+      var(--gm-surface-elevated) 100%
+    );
   color: var(--gm-on-surface);
-  box-shadow: var(--gm-elevation-2), 0 0 0 1px var(--gm-panel-ring);
+  box-shadow:
+    var(--gm-elevation-2),
+    0 0 0 1px var(--gm-panel-ring),
+    0 6px 18px color-mix(in oklab, var(--gm-primary) 12%, transparent);
   display: inline-flex;
   align-items: center;
   gap: 8px;
@@ -2164,9 +2180,16 @@
 
   &:hover {
     transform: translateY(-2px);
-    background: var(--gm-surface-container-low);
-    border-color: var(--gm-outline);
-    box-shadow: var(--gm-elevation-3);
+    background:
+      linear-gradient(
+        135deg,
+        color-mix(in oklab, var(--gm-surface-container-low) 84%, var(--gm-primary-container)) 0%,
+        var(--gm-surface-elevated) 100%
+      );
+    border-color: color-mix(in oklab, var(--gm-primary) 34%, var(--gm-outline));
+    box-shadow:
+      var(--gm-elevation-3),
+      0 8px 22px color-mix(in oklab, var(--gm-primary) 18%, transparent);
   }
 
   &:active {
@@ -2183,6 +2206,11 @@
     align-items: center;
     justify-content: center;
     flex-shrink: 0;
+    transition: transform var(--gm-duration-fast, 150ms) var(--gm-motion-emphasized);
+  }
+
+  &:hover &__sparkle {
+    transform: scale(1.06);
   }
 
   &__text {
@@ -2551,9 +2579,17 @@
   }
 
   .nraft-assistant-fab {
-    background: var(--gm-surface-elevated) !important;
-    border-color: var(--gm-outline-variant) !important;
-    box-shadow: var(--gm-elevation-2), 0 0 0 1px var(--gm-panel-ring) !important;
+    background:
+      linear-gradient(
+        135deg,
+        color-mix(in oklab, var(--gm-surface-elevated) 88%, var(--gm-primary-container)) 0%,
+        var(--gm-surface-elevated) 100%
+      ) !important;
+    border-color: color-mix(in oklab, var(--gm-primary) 26%, var(--gm-outline-variant)) !important;
+    box-shadow:
+      var(--gm-elevation-2),
+      0 0 0 1px var(--gm-panel-ring),
+      0 6px 20px color-mix(in oklab, var(--gm-primary) 14%, transparent) !important;
 
     &__text {
       color: var(--gm-on-surface) !important;

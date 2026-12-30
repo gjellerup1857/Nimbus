@@ -1633,6 +1633,12 @@ body.is-resizing-sidebar-section {
     }
   }
 
+  &__logo-img {
+    border-radius: 6px;
+    object-fit: cover;
+    display: block;
+  }
+
   .nui-sidebar-toggle-btn,
   .nui-right-sidebar-toggle-btn,
   .nui-header-icon-circle-btn {

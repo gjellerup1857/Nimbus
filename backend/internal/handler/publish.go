@@ -536,7 +536,7 @@ func (h *PublishHandler) PublishFolder(w http.ResponseWriter, r *http.Request) {
 }
 
 // PublicHTMLRenderVersion 標示靜態公開頁渲染模板版本；當渲染引擎升級時，啟動對帳會自動重渲染並更新舊版公開頁
-const PublicHTMLRenderVersion = "nraft-render-v3"
+const PublicHTMLRenderVersion = "nraft-render-v4"
 
 const publishSharedBlockStyles = `
     h1 { font-size: 2.2rem; margin-bottom: 24px; border-bottom: 2px solid #f1f5f9; padding-bottom: 12px; }
@@ -630,7 +630,7 @@ func RenderSingleHTML(doc model.Document) string {
 <html lang="zh-TW">
 <head>
   <meta charset="UTF-8">
-  <title>%s - Nraft.do</title>
+  <title>%s - Nimbus</title>
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="nraft-render-version" content="%s">
 %s
@@ -691,7 +691,7 @@ func RenderSitePageHTML(siteName string, currentDoc model.Document, allDocs []mo
 <html lang="zh-TW">
 <head>
   <meta charset="UTF-8">
-  <title>%s | %s - Nraft.do</title>
+  <title>%s | %s - Nimbus</title>
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="nraft-render-version" content="%s">
 %s
@@ -1385,7 +1385,7 @@ func renderBlockWithContext(blk model.Block, orderedLabel string, docDividerStyl
 		}
 		if !isSafePublishMediaURL(src) {
 			if strings.HasPrefix(src, "/api/") {
-				return `<div class="attachment-card">🖼️ <span>站內私有圖片（請於 Nraft.do 主站檢視）</span></div>` + "\n"
+				return `<div class="attachment-card">🖼️ <span>站內私有圖片（請於 Nimbus 主站檢視）</span></div>` + "\n"
 			}
 			return ""
 		}

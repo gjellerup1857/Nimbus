@@ -100,6 +100,7 @@ func TestRenderSingleHTML_AllBlockTypesAndInlineStyles(t *testing.T) {
 	out := RenderSingleHTML(doc)
 
 	expectedSnippets := []string{
+		`<title>全區塊靜態公開頁測試 - Nimbus</title>`,
 		`<meta name="nraft-render-version" content="` + PublicHTMLRenderVersion + `">`,
 		`<img class="doc-cover" src="https://example.com/cover.jpg"`,
 		`<strong>粗體</strong>`,
@@ -196,7 +197,7 @@ func TestRenderSingleHTML_BlockAndInlineXSSDefense(t *testing.T) {
 			t.Fatalf("嚴重資安缺陷：RenderSingleHTML 輸出未攔截之危險字串 %q:\n%s", bad, out)
 		}
 	}
-	if !strings.Contains(out, "站內私有圖片（請於 Nraft.do 主站檢視）") {
+	if !strings.Contains(out, "站內私有圖片（請於 Nimbus 主站檢視）") {
 		t.Errorf("站內私有圖片應降級顯示提示文字而非輸出破圖 img")
 	}
 	if !strings.Contains(out, `class="callout callout-sky"`) {

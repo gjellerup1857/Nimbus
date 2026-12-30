@@ -154,7 +154,7 @@ describe('手機端原廠階層導航、首頁、雙欄卡片網格與底部懸�
     expect(mobileExplorerView.value).toBe('all');
   });
 
-  it('TC-MOBILE-03: 手機端卡片頁標題與操作按鈕（對標圖 2 與 圖 3）：標題、取得 Nraft Plus 與 ··· 更多選項', async () => {
+  it('TC-MOBILE-03: 手機端卡片頁標題與操作按鈕（對標圖 2 與 圖 3）：標題、取得 Nimbus Plus 與 ··· 更多選項', async () => {
     // 模擬切換到資料夾視圖 (圖 2)
     mobileExplorerView.value = 'folder';
     activeFolderId.value = 'f-ai';
@@ -176,10 +176,10 @@ describe('手機端原廠階層導航、首頁、雙欄卡片網格與底部懸�
     const titleEl = container.querySelector('.nui-view-title');
     expect(titleEl?.textContent?.trim()).toBe('1 ai skill');
 
-    // 驗證手機端操作按鈕：取得 Nraft Plus 與 ··· (對標圖 2 & 3)
+    // 驗證手機端操作按鈕：取得 Nimbus Plus 與 ··· (對標圖 2 & 3)
     const plusBtn = container.querySelector('.nui-mobile-plus-pill-btn');
     expect(plusBtn).toBeTruthy();
-    expect(plusBtn?.textContent).toContain('取得 Nraft Plus');
+    expect(plusBtn?.textContent).toContain('取得 Nimbus Plus');
 
     const moreBtn = container.querySelector('.nui-mobile-more-btn');
     expect(moreBtn).toBeTruthy();
@@ -274,7 +274,10 @@ describe('手機端原廠階層導航、首頁、雙欄卡片網格與底部懸�
     await waitNextTick();
     expect(activeView.value).toBe('calendar');
 
-    // 4. 點擊「AI 助理」開關
+    // 4. 點擊「Glow」開關
+    expect(aiBtn.getAttribute('title')).toBe('Glow');
+    expect(aiBtn.getAttribute('aria-label')).toBe('Glow');
+    expect(aiBtn.querySelector('svg[data-icon="glow"]')).not.toBeNull();
     expect(showAISidebar.value).toBe(false);
     aiBtn.click();
     await waitNextTick();

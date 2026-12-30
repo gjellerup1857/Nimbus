@@ -2,7 +2,7 @@ import { h, VNode } from 'preact';
 import { useState, useEffect, useLayoutEffect, useRef, useMemo } from 'preact/hooks';
 import { Block, BlockType } from '../../types';
 import { getActiveSlashPluginItems } from '../../state/plugins';
-import { LineIcon, GeminiSparkleIcon, DownloadIcon, HistoryIcon } from '../Common/LineIcons';
+import { LineIcon, GlowIcon, DownloadIcon, HistoryIcon } from '../Common/LineIcons';
 
 export type SlashMenuCategory = 'structure' | 'blocks' | 'tools' | 'plugins';
 
@@ -228,13 +228,13 @@ const SLASH_ITEMS: SlashMenuItem[] = [
   },
   {
     id: 'ai',
-    title: 'AI 寫作助手',
-    desc: '讓 AI 幫你續寫、擴寫或潤飾',
+    title: 'Glow AI 寫作助手',
+    desc: '讓 Glow 幫你續寫、擴寫或潤飾',
     category: 'tools',
-    icon: <GeminiSparkleIcon size={18} />,
+    icon: <GlowIcon size={18} />,
     type: 'paragraph',
     action: 'ai',
-    keywords: ['ai', 'zhushou'],
+    keywords: ['ai', 'glow', 'zhushou'],
   },
 ];
 

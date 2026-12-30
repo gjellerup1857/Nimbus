@@ -14,7 +14,7 @@ import {
 import {
   CalendarIcon,
   CheckSquareIcon,
-  GeminiSparkleIcon,
+  GlowIcon,
   HomeIcon,
   PlusIcon,
 } from '../Common/LineIcons';
@@ -134,18 +134,18 @@ export function MobileFloatingDock({ onNewDoc }: MobileFloatingDockProps) {
         </button>
       </div>
 
-      {/* 右側膠囊：AI 助理、新增文件 */}
+      {/* 右側膠囊：Glow AI 助理、新增文件 */}
       <div class="nui-dock-capsule nui-dock-capsule--right">
-        {/* Gemini 四芒星 AI 助理按鈕 */}
+        {/* Glow AI 助理按鈕 */}
         <button
           type="button"
           class="dock-btn dock-btn--ai"
           onClick={handleAssistantClick}
-          title="AI 助理"
-          aria-label="AI 助理"
+          title="Glow"
+          aria-label="Glow"
           data-testid="dock-btn-ai"
         >
-          <GeminiSparkleIcon size={18} />
+          <GlowIcon size={18} />
         </button>
 
         {/* 主色實心圓 + 新增文件按鈕 */}

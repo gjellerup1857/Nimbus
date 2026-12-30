@@ -221,7 +221,7 @@ func TestPublicDocPreviewMeta_VisibilityAndPrivacyBoundaries(t *testing.T) {
 	if got3.Title != "未命名頁面" {
 		t.Errorf("空白標題應回退 '未命名頁面'，實際: %q", got3.Title)
 	}
-	if got3.Description != "透過 Nraft.do 分享的文件" {
+	if got3.Description != "透過 Nimbus 智慧筆記雲分享的文件" {
 		t.Errorf("無實質內容應回退預設描述，實際: %q", got3.Description)
 	}
 	if got3.ImageURL != "https://app.nraft.do/logo.png" {
@@ -321,12 +321,12 @@ func TestInjectPublicDocPreviewMeta_RealFrontendIndexHTML(t *testing.T) {
 	out := string(InjectPublicDocPreviewMeta(rawHTML, meta))
 
 	expectedSnippets := []string{
-		`<title>2026 Q4 產品藍圖與設計規範 - Nraft.do</title>`,
+		`<title>2026 Q4 產品藍圖與設計規範 - Nimbus</title>`,
 		`<meta name="description" content="涵蓋核心架構升級、行動端體驗優化與跨團隊協作流程摘要。" />`,
 		`<meta property="og:title" content="2026 Q4 產品藍圖與設計規範" />`,
 		`<meta property="og:description" content="涵蓋核心架構升級、行動端體驗優化與跨團隊協作流程摘要。" />`,
 		`<meta property="og:type" content="article" />`,
-		`<meta property="og:site_name" content="Nraft.do" />`,
+		`<meta property="og:site_name" content="Nimbus" />`,
 		`<meta property="og:url" content="https://nraft.do/doc/doc-line-preview" />`,
 		`<meta property="og:image" content="https://nraft.do/logo.png" />`,
 		`<meta name="twitter:title" content="2026 Q4 產品藍圖與設計規範" />`,
@@ -360,7 +360,8 @@ func TestInjectPublicDocPreviewMeta_RealFrontendIndexHTML(t *testing.T) {
 		}
 	}
 
-	if strings.Contains(out, `<meta property="og:title" content="Nraft.do - 知識庫"`) {
+	if strings.Contains(out, `<meta property="og:title" content="Nraft.do - 知識庫"`) ||
+		strings.Contains(out, `<meta property="og:title" content="Nimbus — 智慧筆記雲"`) {
 		t.Errorf("預設 og:title 未被替換")
 	}
 
@@ -381,18 +382,18 @@ func TestInjectPublicDocPreviewMeta_XSSAndDollarExpansionDefense(t *testing.T) {
       name="description"
       content="預設描述"
     />
-    <meta property="og:title" content="Nraft.do - 知識庫" />
+    <meta property="og:title" content="Nimbus — 智慧筆記雲" />
     <meta
       property="og:description"
       content="預設 OG 描述"
     />
     <meta property="og:type" content="website" />
-    <meta name="twitter:title" content="Nraft.do - 知識庫" />
+    <meta name="twitter:title" content="Nimbus — 智慧筆記雲" />
     <meta
       name="twitter:description"
       content="預設 Twitter 描述"
     />
-    <title>Nraft.do - 知識庫</title>
+    <title>Nimbus — 智慧筆記雲</title>
   </head>
   <body><div id="app"></div></body>
 </html>`)
@@ -420,7 +421,7 @@ func TestInjectPublicDocPreviewMeta_XSSAndDollarExpansionDefense(t *testing.T) {
 	wantTitle := `&#34;&gt;&lt;script&gt;alert(1)&lt;/script&gt; 預算 $1 $100 $$ $&amp;`
 	wantDesc := `摘要 &#34;&gt;&lt;img src=x onerror=alert(1)&gt; 費用 $1 與 $100 報價`
 
-	if !strings.Contains(out, `<title>`+wantTitle+` - Nraft.do</title>`) {
+	if !strings.Contains(out, `<title>`+wantTitle+` - Nimbus</title>`) {
 		t.Errorf("<title> 逃逸或 $1/$100 保留失敗:\n%s", out)
 	}
 	if !strings.Contains(out, `<meta property="og:title" content="`+wantTitle+`" />`) {
@@ -451,10 +452,11 @@ func TestRenderSingleHTML_IncludesOpenGraphAndTwitterMeta(t *testing.T) {
 	out := RenderSingleHTML(doc)
 
 	expected := []string{
+		`<title>LINE 分享卡片測試 &#34;&lt;script&gt;&#34; - Nimbus</title>`,
 		`<meta property="og:title" content="LINE 分享卡片測試 &#34;&lt;script&gt;&#34;">`,
 		`<meta property="og:description" content="重點摘要 內容與 code">`,
 		`<meta property="og:type" content="article">`,
-		`<meta property="og:site_name" content="Nraft.do">`,
+		`<meta property="og:site_name" content="Nimbus">`,
 		`<meta name="twitter:card" content="summary">`,
 		`<meta name="twitter:title" content="LINE 分享卡片測試 &#34;&lt;script&gt;&#34;">`,
 		`<meta name="twitter:description" content="重點摘要 內容與 code">`,
@@ -481,10 +483,11 @@ func TestRenderSitePageHTML_IncludesOpenGraphAndTwitterMeta(t *testing.T) {
 	out := RenderSitePageHTML("產品手冊微站", doc, []model.Document{doc})
 
 	expected := []string{
+		`<title>微站章節標題 &lt;img src=x&gt; | 產品手冊微站 - Nimbus</title>`,
 		`<meta property="og:title" content="微站章節標題 &lt;img src=x&gt;">`,
 		`<meta property="og:description" content="查看 詳細說明 了解流程。">`,
 		`<meta property="og:type" content="article">`,
-		`<meta property="og:site_name" content="Nraft.do">`,
+		`<meta property="og:site_name" content="Nimbus">`,
 		`<meta name="twitter:card" content="summary">`,
 		`<meta name="twitter:title" content="微站章節標題 &lt;img src=x&gt;">`,
 		`<meta name="twitter:description" content="查看 詳細說明 了解流程。">`,

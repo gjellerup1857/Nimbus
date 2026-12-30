@@ -1,19 +1,19 @@
 {
   "specVersion": "0.91",
   "host": {
-    "displayName": "Nraft.do",
+    "displayName": "Nimbus",
     "identifier": "https://nraft.do",
     "documentationUrl": "https://nraft.do/llms.txt",
-    "logoUrl": "https://nraft.do/logo.svg"
+    "logoUrl": "https://nraft.do/logo.png"
   },
   "entries": [
     {
       "identifier": "urn:air:nraft.do:knowledge-mcp:mcp",
-      "displayName": "Nraft.do Knowledge Base MCP Server",
+      "displayName": "Nimbus Cloud Notes MCP Server",
       "type": "application/mcp-server-card+json",
       "url": "https://nraft.do/.well-known/mcp/server-card.json",
       "version": "1.0.0",
-      "description": "Model Context Protocol (MCP) server for Nraft.do personal and team knowledge base workspaces, enabling authenticated AI agents to list, read, search, create, and update structured Markdown documents.",
+      "description": "任何想法，都在雲裡。智慧筆記雲 —— 隨想、協作、AI 輔助。Model Context Protocol (MCP) server for Nimbus personal and team workspaces with Glow AI assistant, enabling authenticated AI agents to list, read, search, create, and update structured Markdown documents.",
       "capabilities": [
         "list_documents",
         "read_document",
@@ -22,6 +22,8 @@
         "append_block"
       ],
       "tags": [
+        "nimbus",
+        "glow-ai",
         "knowledge-base",
         "notes",
         "markdown",
@@ -29,9 +31,9 @@
         "mcp"
       ],
       "representativeQueries": [
-        "List and search my notes and knowledge base documents in Nraft.do",
-        "Read the content of a specific project document or meeting note in Nraft.do",
-        "Create a new Markdown document or append blocks to a workspace note in Nraft.do"
+        "List and search my notes and cloud documents in Nimbus",
+        "Read the content of a specific project document or meeting note in Nimbus",
+        "Create a new Markdown document or append blocks to a Nimbus workspace note"
       ]
     }
   ]

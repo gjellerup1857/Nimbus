@@ -45,7 +45,7 @@ describe('標準 Path 文件分享連結 (/doc/{docId})、向後相容路由與�
     localStorage.clear();
     resetWorkspaceDocCaches();
     window.history.replaceState(null, '', '/');
-    document.title = 'Nraft.do - 知識庫';
+    document.title = 'Nimbus — 智慧筆記雲';
     clipboardText = '';
     toastMessage.value = null;
     token.value = null;
@@ -78,7 +78,7 @@ describe('標準 Path 文件分享連結 (/doc/{docId})、向後相容路由與�
       unmountFn = null;
     }
     window.history.replaceState(null, '', '/');
-    document.title = 'Nraft.do - 知識庫';
+    document.title = 'Nimbus — 智慧筆記雲';
     vi.restoreAllMocks();
   });
 
@@ -303,7 +303,7 @@ describe('標準 Path 文件分享連結 (/doc/{docId})、向後相容路由與�
     expect(window.location.pathname).toBe('/');
   });
 
-  it('TC-DOC-ROUTE-04: 未登入訪客直接開啟 /doc/doc-pub-1 與舊連結 /#doc=doc-pub-1 皆載入公開分享頁並設定瀏覽器標題為「文件名稱 - Nraft.do」', async () => {
+  it('TC-DOC-ROUTE-04: 未登入訪客直接開啟 /doc/doc-pub-1 與舊連結 /#doc=doc-pub-1 皆載入公開分享頁並設定瀏覽器標題為「文件名稱 - Nimbus」', async () => {
     const publicDoc: Document = createMockDocument({
       id: 'doc-pub-1',
       workspaceId: 'ws-pub-demo',
@@ -332,7 +332,7 @@ describe('標準 Path 文件分享連結 (/doc/{docId})、向後相容路由與�
     expect(getDocSpy).not.toHaveBeenCalled();
     expect(isSharedDocView.value).toBe(true);
     expect(currentDoc.value?.id).toBe('doc-pub-1');
-    expect(document.title).toBe('產品架構白皮書 - Nraft.do');
+    expect(document.title).toBe('產品架構白皮書 - Nimbus');
     expect(firstMount.container.textContent).toContain('公開分享正文內容');
 
     firstMount.unmount();
@@ -343,7 +343,7 @@ describe('標準 Path 文件分享連結 (/doc/{docId})、向後相容路由與�
     currentDoc.value = null;
     isSharedDocView.value = false;
     activeView.value = 'explorer';
-    document.title = 'Nraft.do - 知識庫';
+    document.title = 'Nimbus — 智慧筆記雲';
     window.history.replaceState(null, '', '/#doc=doc-pub-1');
 
     const secondMount = mountComponent(h(App, {}));
@@ -354,7 +354,7 @@ describe('標準 Path 文件分享連結 (/doc/{docId})、向後相容路由與�
     expect(getDocSpy).not.toHaveBeenCalled();
     expect(isSharedDocView.value).toBe(true);
     expect(currentDoc.value?.id).toBe('doc-pub-1');
-    expect(document.title).toBe('產品架構白皮書 - Nraft.do');
+    expect(document.title).toBe('產品架構白皮書 - Nimbus');
     expect(window.location.pathname).toBe('/doc/doc-pub-1');
     expect(secondMount.container.textContent).toContain('公開分享正文內容');
 
@@ -367,7 +367,7 @@ describe('標準 Path 文件分享連結 (/doc/{docId})、向後相容路由與�
       currentDoc.value = null;
       isSharedDocView.value = false;
       activeView.value = 'explorer';
-      document.title = 'Nraft.do - 知識庫';
+      document.title = 'Nimbus — 智慧筆記雲';
       window.history.replaceState(null, '', legacyUrl);
 
       const legacyMount = mountComponent(h(App, {}));
@@ -377,7 +377,7 @@ describe('標準 Path 文件分享連結 (/doc/{docId})、向後相容路由與�
       expect(getPubSpy).toHaveBeenCalledWith('doc-pub-1');
       expect(isSharedDocView.value).toBe(true);
       expect(currentDoc.value?.id).toBe('doc-pub-1');
-      expect(document.title).toBe('產品架構白皮書 - Nraft.do');
+      expect(document.title).toBe('產品架構白皮書 - Nimbus');
 
       legacyMount.unmount();
       unmountFn = null;

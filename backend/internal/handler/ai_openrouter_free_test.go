@@ -385,8 +385,8 @@ func TestOpenRouterFree_SameModel400SelfHeal(t *testing.T) {
 		if firstMsg["role"] != "user" {
 			t.Errorf("重試訊息不得含 system role，實際 role=%v", firstMsg["role"])
 		}
-		if content, _ := firstMsg["content"].(string); !strings.Contains(content, "Nraft.do") || !strings.Contains(content, "哈囉") {
-			t.Errorf("system prompt 應併入首則 user 訊息，實際: %q", content)
+		if content, _ := firstMsg["content"].(string); !strings.Contains(content, "Nimbus") || !strings.Contains(content, "Glow") || !strings.Contains(content, "哈囉") {
+			t.Errorf("system prompt 應併入首則 user 訊息並包含 Nimbus 與 Glow，實際: %q", content)
 		}
 	})
 

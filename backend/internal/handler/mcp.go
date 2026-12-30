@@ -120,7 +120,7 @@ func (h *MCPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		tools := []ToolDefinition{
 			{
 				Name:        "list_documents",
-				Description: "列出 Nraft.do 知識庫中的所有筆記與標題",
+				Description: "列出 Nimbus 知識庫中的所有筆記與標題",
 				InputSchema: map[string]interface{}{
 					"type": "object",
 					"properties": map[string]interface{}{
@@ -150,7 +150,7 @@ func (h *MCPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			},
 			{
 				Name:        "create_document",
-				Description: "在 Nraft.do 知識庫中建立一篇新筆記",
+				Description: "在 Nimbus 知識庫中建立一篇新筆記",
 				InputSchema: map[string]interface{}{
 					"type": "object",
 					"properties": map[string]interface{}{

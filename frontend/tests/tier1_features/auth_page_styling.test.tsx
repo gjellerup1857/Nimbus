@@ -29,9 +29,11 @@ describe('登入頁面副標題與切換按鈕高質感排版測試套件', () =
     render(h(AuthPage, {}), container);
     await waitNextTick();
 
-    // 1. 驗證大標題為「歡迎使用 Nraft」
+    // 1. 驗證大標題為「歡迎使用 Nimbus」以及品牌定位與標語
     const titleEl = container.querySelector('.nui-auth-title');
-    expect(titleEl?.textContent).toBe('歡迎使用 Nraft');
+    expect(titleEl?.textContent).toBe('歡迎使用 Nimbus');
+    expect(container.querySelector('.nui-auth-positioning')?.textContent).toBe('任何想法，都在雲裡。');
+    expect(container.querySelector('.nui-auth-slogan')?.textContent).toBe('智慧筆記雲 —— 隨想、協作、AI 輔助');
 
     // 2. 驗證副標題文案與按鈕
     const subtitleEl = container.querySelector('.nui-auth-subtitle');
@@ -60,8 +62,8 @@ describe('登入頁面副標題與切換按鈕高質感排版測試套件', () =
     registerBtn?.click();
     await waitNextTick();
 
-    // 標題切換為「建立 Nraft 帳號」，副標題切換為「建立新帳號以開始使用，或 切換為登入」
-    expect(titleEl?.textContent).toBe('建立 Nraft 帳號');
+    // 標題切換為「建立 Nimbus 帳號」，副標題切換為「建立新帳號以開始使用，或 切換為登入」
+    expect(titleEl?.textContent).toBe('建立 Nimbus 帳號');
     expect(subtitleEl?.textContent).toContain('建立新帳號以開始使用，或 切換為登入');
   });
 

@@ -1,7 +1,7 @@
 import { h } from 'preact';
 import { showAISidebar } from '../../state/ui';
 import { playUISound } from '../../utils/soundHaptics';
-import { GeminiSparkleIcon } from './LineIcons';
+import { GlowIcon } from './LineIcons';
 
 export function AIAssistantButton() {
   if (showAISidebar.value) {
@@ -16,13 +16,13 @@ export function AIAssistantButton() {
         showAISidebar.value = true;
         playUISound('ai');
       }}
-      title="開啟助理"
-      aria-label="助理"
+      title="開啟 Glow"
+      aria-label="Glow"
     >
       <span class="nraft-assistant-fab__sparkle" aria-hidden="true">
-        <GeminiSparkleIcon size={18} />
+        <GlowIcon size={18} />
       </span>
-      <span class="nraft-assistant-fab__text">助理</span>
+      <span class="nraft-assistant-fab__text">Glow</span>
     </button>
   );
 }

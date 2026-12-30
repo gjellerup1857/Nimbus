@@ -117,7 +117,7 @@ func buildSmartNraftResponse(req AIChatRequest) string {
 	switch action {
 	case "summarize":
 		if len(sentences) == 0 {
-			return fmt.Sprintf("### 《%s》重點摘要\n\n目前文件尚無長篇段落內容。建議您先輸入專案背景、會議紀錄或技術規格，助理即可為您即時提煉結構化重點與行動清單。", docTitle)
+			return fmt.Sprintf("### 《%s》重點摘要\n\n目前文件尚無長篇段落內容。建議您先輸入專案背景、會議紀錄或技術規格，Glow 即可為您即時提煉結構化重點與行動清單。", docTitle)
 		}
 		var sb strings.Builder
 		sb.WriteString(fmt.Sprintf("### 《%s》結構化重點摘要\n\n", docTitle))
@@ -197,7 +197,7 @@ func buildSmartNraftResponse(req AIChatRequest) string {
 
 	case "translate":
 		if len(sentences) == 0 {
-			return fmt.Sprintf("### 多語系翻譯助理\n\n請在《%s》中提供欲翻譯的內容，或直接在下方輸入框貼上原文，我將立即為您精準翻譯。", docTitle)
+			return fmt.Sprintf("### 多語系翻譯（Glow）\n\n請在《%s》中提供欲翻譯的內容，或直接在下方輸入框貼上原文，我將立即為您精準翻譯。", docTitle)
 		}
 		var sb strings.Builder
 		sb.WriteString(fmt.Sprintf("### 《%s》專業雙語要點對照\n\n", docTitle))

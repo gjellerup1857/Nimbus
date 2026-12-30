@@ -133,7 +133,7 @@ describe('分享 > 匯出全功能與純淨列印／PDF 測試套件', () => {
     createdBlobMap = new Map();
     clipboardText = '';
     toastMessage.value = null;
-    document.title = 'Nraft.do - 知識庫';
+    document.title = 'Nimbus — 智慧筆記雲';
 
     origCreateObjectURL = URL.createObjectURL;
     origRevokeObjectURL = URL.revokeObjectURL;
@@ -178,7 +178,7 @@ describe('分享 > 匯出全功能與純淨列印／PDF 測試套件', () => {
     URL.revokeObjectURL = origRevokeObjectURL;
     HTMLAnchorElement.prototype.click = origAnchorClick;
     (window as any).print = origPrint;
-    document.title = 'Nraft.do - 知識庫';
+    document.title = 'Nimbus — 智慧筆記雲';
     document.documentElement.classList.remove('nraft-printing');
     vi.useRealTimers();
   });
@@ -357,7 +357,7 @@ describe('分享 > 匯出全功能與純淨列印／PDF 測試套件', () => {
 
     // 模擬列印完成觸發 afterprint -> 還原原本瀏覽器標題
     window.dispatchEvent(new Event('afterprint'));
-    expect(document.title).toBe('Nraft.do - 知識庫');
+    expect(document.title).toBe('Nimbus — 智慧筆記雲');
   });
 
   it('TC-EXPORT-06: 直接觸發瀏覽器列印（Cmd+P / beforeprint）會自動退焦編輯框並切換／還原文件標題', () => {
@@ -373,7 +373,7 @@ describe('分享 > 匯出全功能與純淨列印／PDF 測試套件', () => {
     expect(document.documentElement.classList.contains('nraft-printing')).toBe(true);
 
     window.dispatchEvent(new Event('afterprint'));
-    expect(document.title).toBe('Nraft.do - 知識庫');
+    expect(document.title).toBe('Nimbus — 智慧筆記雲');
     expect(document.documentElement.classList.contains('nraft-printing')).toBe(false);
 
     cleanup();
@@ -623,7 +623,7 @@ describe('分享 > 匯出全功能與純淨列印／PDF 測試套件', () => {
 
     // 使用者關閉列印對話框觸發 afterprint -> 立刻還原
     window.dispatchEvent(new Event('afterprint'));
-    expect(document.title).toBe('Nraft.do - 知識庫');
+    expect(document.title).toBe('Nimbus — 智慧筆記雲');
     expect(document.documentElement.classList.contains('nraft-printing')).toBe(false);
     cancel();
   });

@@ -579,7 +579,7 @@ export function TabBar({
             >
               <img
                 src="/logo.png"
-                alt="Nraft"
+                alt="Nimbus"
                 class="nraft-tabbar__logo-img"
                 width="22"
                 height="22"
@@ -995,7 +995,7 @@ export function TabBar({
                 title="說明與支援"
                 aria-label="說明與支援"
                 onClick={() => {
-                  toastMessage.value = { text: '歡迎使用 Nraft.do 知識庫！' };
+                  toastMessage.value = { text: '歡迎使用 Nimbus 智慧筆記雲！' };
                 }}
               >
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">

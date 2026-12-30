@@ -888,11 +888,17 @@ var discoveryStaticFiles = map[string]string{
 }
 
 var dailyCachedStaticFiles = map[string]bool{
-	"/logo.svg":      true,
-	"/favicon.svg":   true,
-	"/favicon.png":   true,
-	"/favicon.ico":   true,
-	"/theme-init.js": true,
+	"/logo.svg":             true,
+	"/logo.png":             true,
+	"/apple-touch-icon.png": true,
+	"/favicon.svg":          true,
+	"/favicon.png":          true,
+	"/favicon.ico":          true,
+	"/favicon-32x32.png":    true,
+	"/favicon-16x16.png":    true,
+	"/nimbus-icon-192.png":  true,
+	"/nimbus-icon-512.png":  true,
+	"/theme-init.js":        true,
 }
 
 func hasRawTraversalOrControl(rawPath string) bool {

@@ -33,7 +33,7 @@ describe('瀏覽器分頁標題（document.title）與公開分享視圖精簡�
     token.value = null;
   });
 
-  it('TC-TITLE-01: 開啟一般文件與公開分享文件時，瀏覽器標題應前置文件名稱並附 Nraft.do 品牌後綴', () => {
+  it('TC-TITLE-01: 開啟一般文件與公開分享文件時，瀏覽器標題應前置文件名稱並附 Nimbus 品牌後綴', () => {
     expect(
       resolveBrowserDocumentTitle({
         isAuthenticated: true,
@@ -42,7 +42,7 @@ describe('瀏覽器分頁標題（document.title）與公開分享視圖精簡�
         hasCurrentDoc: true,
         currentDocTitle: '單耘(Gjellerup / Yun Shan)',
       })
-    ).toBe('單耘(Gjellerup / Yun Shan) - Nraft.do');
+    ).toBe('單耘(Gjellerup / Yun Shan) - Nimbus');
 
     // 未登入訪客檢視公開分享文件仍應顯示該文件名稱
     expect(
@@ -53,7 +53,7 @@ describe('瀏覽器分頁標題（document.title）與公開分享視圖精簡�
         hasCurrentDoc: true,
         currentDocTitle: '產品路線圖 2026',
       })
-    ).toBe('產品路線圖 2026 - Nraft.do');
+    ).toBe('產品路線圖 2026 - Nimbus');
 
     // 空標題或僅含空白／換行時安全回退「未命名頁面」
     expect(
@@ -64,7 +64,7 @@ describe('瀏覽器分頁標題（document.title）與公開分享視圖精簡�
         hasCurrentDoc: true,
         currentDocTitle: '  \n\t  ',
       })
-    ).toBe('未命名頁面 - Nraft.do');
+    ).toBe('未命名頁面 - Nimbus');
 
     expect(normalizeBrowserTitleText('第一行\n\t第二行   第三段')).toBe('第一行 第二行 第三段');
   });
@@ -78,6 +78,7 @@ describe('瀏覽器分頁標題（document.title）與公開分享視圖精簡�
         hasCurrentDoc: false,
       })
     ).toBe(DEFAULT_BROWSER_TITLE);
+    expect(DEFAULT_BROWSER_TITLE).toBe('Nimbus — 智慧筆記雲');
 
     expect(
       resolveBrowserDocumentTitle({
@@ -87,7 +88,7 @@ describe('瀏覽器分頁標題（document.title）與公開分享視圖精簡�
         hasCurrentDoc: false,
         activeTaskTitle: '今天下午五點',
       })
-    ).toBe('今天下午五點 - Nraft.do');
+    ).toBe('今天下午五點 - Nimbus');
 
     expect(
       resolveBrowserDocumentTitle({
@@ -97,7 +98,7 @@ describe('瀏覽器分頁標題（document.title）與公開分享視圖精簡�
         hasCurrentDoc: false,
         activeTaskTitle: null,
       })
-    ).toBe('任務 - Nraft.do');
+    ).toBe('任務 - Nimbus');
 
     expect(
       resolveBrowserDocumentTitle({
@@ -106,7 +107,7 @@ describe('瀏覽器分頁標題（document.title）與公開分享視圖精簡�
         effectiveView: 'calendar',
         hasCurrentDoc: false,
       })
-    ).toBe('月曆 - Nraft.do');
+    ).toBe('月曆 - Nimbus');
 
     expect(
       resolveBrowserDocumentTitle({
@@ -115,7 +116,7 @@ describe('瀏覽器分頁標題（document.title）與公開分享視圖精簡�
         effectiveView: 'graph',
         hasCurrentDoc: false,
       })
-    ).toBe('知識圖譜 - Nraft.do');
+    ).toBe('知識圖譜 - Nimbus');
 
     expect(
       resolveBrowserDocumentTitle({
@@ -124,7 +125,7 @@ describe('瀏覽器分頁標題（document.title）與公開分享視圖精簡�
         effectiveView: 'mindmap',
         hasCurrentDoc: false,
       })
-    ).toBe('心智圖 - Nraft.do');
+    ).toBe('心智圖 - Nimbus');
 
     expect(
       resolveBrowserDocumentTitle({
@@ -133,7 +134,7 @@ describe('瀏覽器分頁標題（document.title）與公開分享視圖精簡�
         effectiveView: 'shared',
         hasCurrentDoc: false,
       })
-    ).toBe('與我共享 - Nraft.do');
+    ).toBe('與我共享 - Nimbus');
 
     expect(
       resolveBrowserDocumentTitle({
@@ -143,7 +144,7 @@ describe('瀏覽器分頁標題（document.title）與公開分享視圖精簡�
         hasCurrentDoc: false,
         activeFolderId: '__trash__',
       })
-    ).toBe('垃圾桶 - Nraft.do');
+    ).toBe('垃圾桶 - Nimbus');
 
     expect(
       resolveBrowserDocumentTitle({
@@ -154,7 +155,7 @@ describe('瀏覽器分頁標題（document.title）與公開分享視圖精簡�
         activeFolderId: 'fld-1',
         activeFolderName: '工作履歷',
       })
-    ).toBe('工作履歷 - Nraft.do');
+    ).toBe('工作履歷 - Nimbus');
 
     expect(
       resolveBrowserDocumentTitle({
@@ -164,7 +165,7 @@ describe('瀏覽器分頁標題（document.title）與公開分享視圖精簡�
         hasCurrentDoc: false,
         activeTag: 'OKR',
       })
-    ).toBe('#OKR - Nraft.do');
+    ).toBe('#OKR - Nimbus');
 
     expect(
       resolveBrowserDocumentTitle({
@@ -173,24 +174,24 @@ describe('瀏覽器分頁標題（document.title）與公開分享視圖精簡�
         effectiveView: 'explorer',
         hasCurrentDoc: false,
       })
-    ).toBe('所有文件 - Nraft.do');
+    ).toBe('所有文件 - Nimbus');
   });
 
   it('TC-TITLE-03: syncBrowserDocumentTitle 正常更新 document.title，且列印期間（nraft-printing）絕不覆寫暫存列印檔名', () => {
-    syncBrowserDocumentTitle('單耘(Gjellerup / Yun Shan) - Nraft.do');
-    expect(document.title).toBe('單耘(Gjellerup / Yun Shan) - Nraft.do');
+    syncBrowserDocumentTitle('單耘(Gjellerup / Yun Shan) - Nimbus');
+    expect(document.title).toBe('單耘(Gjellerup / Yun Shan) - Nimbus');
 
     // 模擬 preparePageForPrint 進入列印模式並將 title 改為純 PDF 檔名
     document.documentElement.classList.add('nraft-printing');
     document.title = '單耘(Gjellerup _ Yun Shan)';
 
-    syncBrowserDocumentTitle('所有文件 - Nraft.do');
+    syncBrowserDocumentTitle('所有文件 - Nimbus');
     expect(document.title).toBe('單耘(Gjellerup _ Yun Shan)');
 
     // 離開列印模式後恢復正常同步
     document.documentElement.classList.remove('nraft-printing');
-    syncBrowserDocumentTitle('單耘(Gjellerup / Yun Shan) - Nraft.do');
-    expect(document.title).toBe('單耘(Gjellerup / Yun Shan) - Nraft.do');
+    syncBrowserDocumentTitle('單耘(Gjellerup / Yun Shan) - Nimbus');
+    expect(document.title).toBe('單耘(Gjellerup / Yun Shan) - Nimbus');
   });
 
   it('TC-SHARED-CLEAN-04: 公開分享視圖移除頂欄「?」說明按鈕與標題下方統計微件列，一般編輯模式維持正常顯示', async () => {

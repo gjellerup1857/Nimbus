@@ -1,5 +1,5 @@
 /**
- * Nraft.do WebMCP 安全漸進增強工具註冊模組
+ * Nimbus WebMCP 安全漸進增強工具註冊模組
  * 嚴格偵測 navigator.modelContext.registerTool 能力，不支援時零副作用安全降級（no-op）。
  * 僅註冊最多 4 個唯讀、低風險、具嚴格 JSON Schema 驗證之工作區查詢工具。
  */
@@ -61,7 +61,7 @@ function resolveModelContext(): WebMCPModelContextLike | null {
 }
 
 /**
- * 註冊 Nraft.do WebMCP 唯讀工具集，並回傳冪等的 cleanup 反註冊函式。
+ * 註冊 Nimbus WebMCP 唯讀工具集，並回傳冪等的 cleanup 反註冊函式。
  * 若當前環境不支援 WebMCP（無 navigator.modelContext.registerTool），安全回傳空 cleanup 函式。
  */
 export function registerNraftWebMCPTools(options: RegisterNraftWebMCPOptions = {}): () => void {
@@ -88,7 +88,7 @@ export function registerNraftWebMCPTools(options: RegisterNraftWebMCPOptions = {
     {
       name: 'get_workspace_overview',
       description:
-        '取得目前 Nraft.do 工作區的安全概覽（登入狀態、工作區識別、頂層活躍文件數、資料夾數與目前開啟文件標題）。',
+        '取得目前 Nimbus 工作區的安全概覽（登入狀態、工作區識別、頂層活躍文件數、資料夾數與目前開啟文件標題）。',
       inputSchema: {
         type: 'object',
         properties: {},
@@ -128,7 +128,7 @@ export function registerNraftWebMCPTools(options: RegisterNraftWebMCPOptions = {
     },
     {
       name: 'search_notes',
-      description: '依關鍵字在目前 Nraft.do 工作區的活躍筆記標題與標籤中搜尋並回傳安全摘要清單。',
+      description: '依關鍵字在目前 Nimbus 工作區的活躍筆記標題與標籤中搜尋並回傳安全摘要清單。',
       inputSchema: {
         type: 'object',
         properties: {
@@ -189,7 +189,7 @@ export function registerNraftWebMCPTools(options: RegisterNraftWebMCPOptions = {
     },
     {
       name: 'get_current_document_outline',
-      description: '取得目前開啟的 Nraft.do 文件標題與章節大綱結構（僅回傳純文字標題與層級）。',
+      description: '取得目前開啟的 Nimbus 文件標題與章節大綱結構（僅回傳純文字標題與層級）。',
       inputSchema: {
         type: 'object',
         properties: {},

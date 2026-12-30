@@ -835,7 +835,7 @@ describe('全站前端應用層、任務日曆與 UI 巡檢缺陷回歸測試套
     await act(async () => {
       await flushAsync(30);
     });
-    expect(quickCreateSpy).toHaveBeenCalledWith('ws-alpha', 'AI 助理生成筆記');
+    expect(quickCreateSpy).toHaveBeenCalledWith('ws-alpha', 'Glow 生成筆記');
     expect(saveDocSpy).toHaveBeenCalledWith('ws-alpha', expect.objectContaining({ id: 'doc-after-exit-ro' }));
     expect(workspaceMeta.value?.docMeta['doc-after-exit-ro']).toBeDefined();
 

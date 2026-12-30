@@ -1,7 +1,7 @@
 import type { ActiveView } from '../state/ui';
 
-export const DEFAULT_BROWSER_TITLE = 'Nraft.do - 知識庫';
-export const BROWSER_TITLE_BRAND = 'Nraft.do';
+export const DEFAULT_BROWSER_TITLE = 'Nimbus — 智慧筆記雲';
+export const BROWSER_TITLE_BRAND = 'Nimbus';
 
 export interface BrowserTitleContext {
   isAuthenticated: boolean;
@@ -25,9 +25,9 @@ export function normalizeBrowserTitleText(raw?: string | null): string {
 
 /**
  * 依當前應用狀態解析對應的瀏覽器分頁標題（document.title）
- * - 開啟文件／公開分享／任務詳情：前置文件名稱（如「單耘(Gjellerup / Yun Shan) - Nraft.do」），對齊發佈頁慣例與無障礙指引
- * - 其他工作區視圖：前置視圖／資料夾／標籤名稱（如「任務 - Nraft.do」、「月曆 - Nraft.do」）
- * - 未登入登入頁：維持「Nraft.do - 知識庫」
+ * - 開啟文件／公開分享／任務詳情：前置文件名稱（如「單耘(Gjellerup / Yun Shan) - Nimbus」），對齊發佈頁慣例與無障礙指引
+ * - 其他工作區視圖：前置視圖／資料夾／標籤名稱（如「任務 - Nimbus」、「月曆 - Nimbus」）
+ * - 未登入登入頁：維持「Nimbus — 智慧筆記雲」
  */
 export function resolveBrowserDocumentTitle(ctx: BrowserTitleContext): string {
   if (!ctx.isAuthenticated && !ctx.isSharedDocView) {

@@ -95,22 +95,22 @@ describe('助理面板改版與 14 天對話紀錄管理（桌面右鍵＋手機
     setViewport(1280, 860);
   });
 
-  it('TC-AI-UI-01: 標題改為「助理」、模型名稱置於 logo+助理下方齊左、移除上下文欄、移除固定智慧動作區並內嵌於開頭 AI 訊息', async () => {
+  it('TC-AI-UI-01: 標題改為「Glow」、模型名稱置於 logo+Glow 下方齊左、移除上下文欄、移除固定智慧動作區並內嵌於開頭 AI 訊息', async () => {
     await act(async () => {
       render(h(AIAssistant, {}), container);
     });
 
-    // 1. 標題與文案均改為「助理」，不再顯示「Nraft 助理」或「Nraft Assistant」
+    // 1. 標題與文案均改為「Glow」，不再顯示「Nraft 助理」或「Nraft Assistant」
     const titleEl = container.querySelector('.nraft-ai-assistant__title');
-    expect(titleEl?.textContent?.trim()).toBe('助理');
+    expect(titleEl?.textContent?.trim()).toBe('Glow');
     expect(container.textContent).not.toContain('Nraft 助理');
     expect(container.textContent).not.toContain('Nraft Assistant');
 
     const textarea = container.querySelector('.nraft-ai-assistant__textarea') as HTMLTextAreaElement;
-    expect(textarea.placeholder).toContain('向助理提問');
+    expect(textarea.placeholder).toContain('向 Glow 提問');
     expect(textarea.placeholder).not.toContain('Nraft');
 
-    // 2. 模型名稱膠囊改放到 logo+助理 的下方獨立齊左列 (.nraft-ai-assistant__model-row)
+    // 2. 模型名稱膠囊改放到 logo+Glow 的下方獨立齊左列 (.nraft-ai-assistant__model-row)
     const header = container.querySelector('.nraft-ai-assistant__header')!;
     const headerChildren = Array.from(header.children);
     expect(headerChildren[0].classList.contains('nraft-ai-assistant__header-top')).toBe(true);
@@ -129,7 +129,7 @@ describe('助理面板改版與 14 天對話紀錄管理（桌面右鍵＋手機
     const messagesBox = container.querySelector('[data-testid="ai-messages-container"]')!;
     const firstAiMsg = messagesBox.querySelector('.nraft-ai-assistant__msg--ai')!;
     expect(firstAiMsg).toBeTruthy();
-    expect(firstAiMsg.querySelector('.nraft-ai-assistant__msg-author')?.textContent?.trim()).toBe('助理');
+    expect(firstAiMsg.querySelector('.nraft-ai-assistant__msg-author')?.textContent?.trim()).toBe('Glow');
 
     const inlineActions = firstAiMsg.querySelector('[data-testid="ai-welcome-quick-actions"]')!;
     expect(inlineActions).toBeTruthy();
@@ -146,7 +146,7 @@ describe('助理面板改版與 14 天對話紀錄管理（桌面右鍵＋手機
       '腦力激盪',
     ]);
 
-    // 同步確認 WorkspaceSettings 按鈕文案也已改為「開啟助理面板」
+    // 同步確認 WorkspaceSettings 按鈕文案也已改為「開啟 Glow 面板」
     const settingsContainer = document.createElement('div');
     document.body.appendChild(settingsContainer);
     settingsTargetMenu.value = 'ai';
@@ -160,7 +160,7 @@ describe('助理面板改版與 14 天對話紀錄管理（桌面右鍵＋手機
     await act(async () => {
       render(h(WorkspaceSettings, { onClose: vi.fn(), onSaveAiSettings: vi.fn() }), settingsContainer);
     });
-    expect(settingsContainer.textContent).toContain('開啟助理面板');
+    expect(settingsContainer.textContent).toContain('開啟 Glow 面板');
     expect(settingsContainer.textContent).not.toContain('開啟 Nraft 助理面板');
     render(null, settingsContainer);
     settingsContainer.remove();
@@ -1106,7 +1106,7 @@ describe('助理面板改版與 14 天對話紀錄管理（桌面右鍵＋手機
     });
     const fab = container.querySelector('.nraft-assistant-fab') as HTMLButtonElement | null;
     expect(fab).not.toBeNull();
-    expect(fab?.textContent?.trim()).toBe('助理');
+    expect(fab?.textContent?.trim()).toBe('Glow');
 
     // 點擊浮動按鈕展開助理面板後，浮動按鈕應立即隱藏
     await act(async () => {

@@ -31,12 +31,12 @@ func TestBuildInviteEmailHTML(t *testing.T) {
 	subject, htmlBody := BuildInviteEmailHTML(data)
 
 	// 1. 驗證標題
-	expectedSubject := "耘子 邀請你加入 Nraft.do 工作區「💻 研發小組」"
+	expectedSubject := "耘子 邀請你加入 Nimbus 工作區「💻 研發小組」"
 	if subject != expectedSubject {
 		t.Errorf("標題不正確，預期: %s，實際為: %s", expectedSubject, subject)
 	}
 
-	// 2. 驗證信件關鍵元素
+	// 2. 驗證信件關鍵元素與 Nimbus 品牌視覺
 	if !strings.Contains(htmlBody, "💻 研發小組") {
 		t.Errorf("信件內容缺少工作區名稱")
 	}
@@ -51,6 +51,17 @@ func TestBuildInviteEmailHTML(t *testing.T) {
 	}
 	if !strings.Contains(htmlBody, "7 天") {
 		t.Errorf("信件內容缺少有效期說明")
+	}
+	for _, want := range []string{
+		"Nimbus",
+		"邀請你一起在 Nimbus 共同編輯、組織筆記並協同規劃。",
+		"本邀請信由 Nimbus 系統自動寄發",
+		"© 2026 Nimbus · 任何想法，都在雲裡。智慧筆記雲 —— 隨想、協作、AI 輔助",
+		"linear-gradient(135deg, #68B8F8 0%, #9389F6 52%, #C084FC 100%)",
+	} {
+		if !strings.Contains(htmlBody, want) {
+			t.Errorf("信件內容缺少預期 Nimbus 品牌元素: %q", want)
+		}
 	}
 }
 
@@ -67,7 +78,7 @@ func TestMailer_RejectsCRLFInjectionAndUsesBareMailFromWithContextTimeout(t *tes
 	m := &Mailer{
 		SMTPHost: "127.0.0.1",
 		SMTPPort: 2525,
-		SMTPFrom: "Nraft.do 團隊 <invitations@nraft.do>",
+		SMTPFrom: "Nimbus 團隊 <invitations@nraft.do>",
 	}
 	if err := m.SendInviteEmail(context.Background(), data, "victim@example.com\r\nBcc: attacker@evil.com"); err == nil {
 		t.Fatalf("預期拒絕含 CRLF 注入的收件人信箱")
@@ -129,7 +140,7 @@ func TestMailer_RejectsCRLFInjectionAndUsesBareMailFromWithContextTimeout(t *tes
 	mMock := &Mailer{
 		SMTPHost: host,
 		SMTPPort: port,
-		SMTPFrom: "Nraft.do 團隊 <invitations@nraft.do>",
+		SMTPFrom: "Nimbus 團隊 <invitations@nraft.do>",
 	}
 	if err := mMock.SendInviteEmail(context.Background(), data, "member@example.com"); err != nil {
 		t.Fatalf("本地 Mock SMTP 發信失敗: %v", err)
@@ -159,7 +170,7 @@ func TestMailer_RejectsCRLFInjectionAndUsesBareMailFromWithContextTimeout(t *tes
 	mHang := &Mailer{
 		SMTPHost: hHost,
 		SMTPPort: hPort,
-		SMTPFrom: "Nraft.do 團隊 <invitations@nraft.do>",
+		SMTPFrom: "Nimbus 團隊 <invitations@nraft.do>",
 	}
 	timeoutCtx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
 	defer cancel()
@@ -401,8 +412,8 @@ func TestMailer_ResendFailureFallsBackToSMTPAndUsesSMTPUserAsDefaultFrom(t *test
 		}
 		dec := new(mime.WordDecoder)
 		decodedFrom, decErr := dec.DecodeHeader(rawFromHeader)
-		if decErr != nil || !strings.Contains(decodedFrom, "Nraft.do 團隊") {
-			t.Fatalf("解碼後的 From 標頭應包含 Nraft.do 團隊，實際: %q (err=%v)", decodedFrom, decErr)
+		if decErr != nil || !strings.Contains(decodedFrom, "Nimbus 團隊") {
+			t.Fatalf("解碼後的 From 標頭應包含 Nimbus 團隊，實際: %q (err=%v)", decodedFrom, decErr)
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatalf("逾時未收到本地 Mock SMTP 捕獲訊息")
@@ -572,7 +583,7 @@ func TestMailer_NewMailerFromEnvAndDescribeConfigNoSecrets(t *testing.T) {
 		if m.SMTPFrom != "" {
 			t.Fatalf("MAIL_FROM 與 SMTP_FROM 皆空時 SMTPFrom 必須保留空字串，實際: %q", m.SMTPFrom)
 		}
-		if got := m.resolveSMTPFrom(); got != "Nraft.do 團隊 <team.sender@gmail.com>" {
+		if got := m.resolveSMTPFrom(); got != "Nimbus 團隊 <team.sender@gmail.com>" {
 			t.Fatalf("resolveSMTPFrom 應動態使用 SMTPUser，實際: %q", got)
 		}
 		if got := m.resolveResendFrom(); got != defaultFromAddress {

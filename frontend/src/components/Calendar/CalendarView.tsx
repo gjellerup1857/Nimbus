@@ -207,13 +207,20 @@ export function CalendarView({
   const todayMonth = today.getMonth(); // 0 ~ 11
   const todayDay = today.getDate();
   const todayDateStr = `${todayYear}-${String(todayMonth + 1).padStart(2, '0')}-${String(todayDay).padStart(2, '0')}`;
+  const todayDayInfo = {
+    year: todayYear,
+    month: todayMonth,
+    day: todayDay,
+    weekdayZh: WEEKDAY_ZH[today.getDay()],
+    weekdayFullZh: WEEKDAY_FULL_ZH[today.getDay()],
+  };
 
   // 當前檢視焦點月份 (頂部標題調整)
   const [viewYear, setViewYear] = useState<number>(todayYear);
   const [viewMonth, setViewMonth] = useState<number>(todayMonth);
 
-  // 選中之日期格子（同時追蹤所屬月份 key，避免前後月重疊日期重複渲染浮動卡片）
-  const [selectedDateStr, setSelectedDateStr] = useState<string>(todayDateStr);
+  // 選中之日期格子（允許 null 以支援取消選中；同時追蹤所屬月份 key，避免前後月重疊日期重複渲染浮動卡片）
+  const [selectedDateStr, setSelectedDateStr] = useState<string | null>(todayDateStr);
   const [selectedMonthKey, setSelectedMonthKey] = useState<string>(`${todayYear}-${todayMonth + 1}`);
   const [floatingDatePlacement, setFloatingDatePlacement] = useState<'above' | 'below'>('above');
   const floatingPlacementRef = useRef<'above' | 'below'>('above');
@@ -224,13 +231,16 @@ export function CalendarView({
     day: number;
     weekdayZh: string;
     weekdayFullZh: string;
-  }>({
-    year: todayYear,
-    month: todayMonth,
-    day: todayDay,
-    weekdayZh: WEEKDAY_ZH[today.getDay()],
-    weekdayFullZh: WEEKDAY_FULL_ZH[today.getDay()],
-  });
+  }>(todayDayInfo);
+
+  const clearSelectedDate = useCallback(() => {
+    setSelectedDateStr(null);
+    selectedCellRef.current = null;
+  }, []);
+
+  // 取消選中狀態下，快速新增任務與手機底部操作列安全回退今日，絕不送出空日期
+  const effectiveSelectedDateStr = selectedDateStr || todayDateStr;
+  const effectiveSelectedDayInfo = selectedDateStr === null ? todayDayInfo : selectedDayInfo;
 
   // 讀取每週起始日偏好（週日或週一）
   const weekStart = calendarWeekStart.value;
@@ -904,7 +914,7 @@ export function CalendarView({
   const handleCreateQuickTask = async (openInInbox: boolean) => {
     if (isSubmitting) return;
     const title = quickTaskTitle.trim() || '新任務';
-    const scheduleStr = `${selectedDayInfo.month + 1}月${selectedDayInfo.day}日 ${selectedDayInfo.weekdayFullZh}`;
+    const scheduleStr = `${effectiveSelectedDayInfo.month + 1}月${effectiveSelectedDayInfo.day}日 ${effectiveSelectedDayInfo.weekdayFullZh}`;
     const categoryLabel = getTaskCategoryLabel(quickTaskCategory);
     setQuickTaskError(null);
     setIsSubmitting(true);
@@ -934,7 +944,7 @@ export function CalendarView({
         taskChecked: false,
         taskCategory: quickTaskCategory,
         taskSchedule: scheduleStr,
-        taskScheduledIso: selectedDateStr,
+        taskScheduledIso: effectiveSelectedDateStr,
         taskFlag: quickTaskFlag,
         blocks: [
           {
@@ -945,7 +955,7 @@ export function CalendarView({
               checked: false,
               taskStatus: 'todo',
               schedule: scheduleStr,
-              scheduledIso: selectedDateStr,
+              scheduledIso: effectiveSelectedDateStr,
               category: categoryLabel,
               flag: quickTaskFlag,
             },
@@ -959,7 +969,7 @@ export function CalendarView({
         await onSaveDoc(updatedTaskDoc);
       }
 
-      toastMessage.value = { text: `已成功新增任務「${title}」（${selectedDayInfo.weekdayFullZh}）` };
+      toastMessage.value = { text: `已成功新增任務「${title}」（${effectiveSelectedDayInfo.weekdayFullZh}）` };
       setShowQuickTaskModal(false);
 
       if (openInInbox) {
@@ -1023,12 +1033,48 @@ export function CalendarView({
   }, []);
 
   useEffect(() => {
+    if (!selectedDateStr) {
+      selectedCellRef.current = null;
+      return;
+    }
     if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
       const rafId = window.requestAnimationFrame(() => updateFloatingDatePlacement());
       return () => window.cancelAnimationFrame(rafId);
     }
     updateFloatingDatePlacement();
   }, [selectedDateStr, selectedMonthKey, loadedMonths, updateFloatingDatePlacement]);
+
+  // 支援按下 Escape 取消當前選中日期（不干擾彈窗、搜尋列與逾期抽屜自身 Escape 行為）
+  const escapeGuardRef = useRef({
+    showQuickTaskModal,
+    showCalendarSearch,
+    showOverdueDrawer,
+    selectedDateStr,
+  });
+  escapeGuardRef.current = {
+    showQuickTaskModal,
+    showCalendarSearch,
+    showOverdueDrawer,
+    selectedDateStr,
+  };
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      const state = escapeGuardRef.current;
+      if (
+        e.key === 'Escape' &&
+        !state.showQuickTaskModal &&
+        !state.showCalendarSearch &&
+        !state.showOverdueDrawer &&
+        state.selectedDateStr !== null
+      ) {
+        clearSelectedDate();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [clearSelectedDate]);
 
   const handleCalendarScroll = (e: Event) => {
     const el = e.currentTarget as HTMLElement;
@@ -1102,15 +1148,19 @@ export function CalendarView({
     });
   };
 
+  const loadedMonthKeySet = new Set(loadedMonths.map((m) => m.key));
+  const hasSelectedMonthLoaded = loadedMonthKeySet.has(selectedMonthKey);
+
   const selectedDayCell: DayGridItem = {
-    year: selectedDayInfo.year,
-    month: selectedDayInfo.month,
-    day: selectedDayInfo.day,
-    dateStr: selectedDateStr,
-    isCurrentMonth: selectedDayInfo.year === viewYear && selectedDayInfo.month === viewMonth,
-    isToday: selectedDateStr === todayDateStr,
-    weekdayZh: selectedDayInfo.weekdayZh,
-    weekdayFullZh: selectedDayInfo.weekdayFullZh,
+    year: effectiveSelectedDayInfo.year,
+    month: effectiveSelectedDayInfo.month,
+    day: effectiveSelectedDayInfo.day,
+    dateStr: effectiveSelectedDateStr,
+    isCurrentMonth:
+      effectiveSelectedDayInfo.year === viewYear && effectiveSelectedDayInfo.month === viewMonth,
+    isToday: effectiveSelectedDateStr === todayDateStr,
+    weekdayZh: effectiveSelectedDayInfo.weekdayZh,
+    weekdayFullZh: effectiveSelectedDayInfo.weekdayFullZh,
   };
   const selectedDailyNote = getDailyNoteForDay(selectedDayCell);
 
@@ -1533,7 +1583,7 @@ export function CalendarView({
           onScroll={handleCalendarScroll}
         >
           {/* 星期列表頭 (吸頂保持可見) */}
-          <div class="nui-calendar-weekdays-row">
+          <div class="nui-calendar-weekdays-row" onClick={() => clearSelectedDate()}>
             {weekDays.map((w) => (
               <div key={w} class="weekday-cell">
                 {w}
@@ -1546,7 +1596,7 @@ export function CalendarView({
             {loadedMonths.map((mObj) => (
               <div key={mObj.key} class="nui-calendar-month-section" id={`month-banner-${mObj.key}`}>
                 {/* 月份橫幅標籤 */}
-                <div class="nui-calendar-month-banner">
+                <div class="nui-calendar-month-banner" onClick={() => clearSelectedDate()}>
                   <CalendarIcon size={17} />
                   <span>{mObj.title}</span>
                 </div>
@@ -1556,11 +1606,30 @@ export function CalendarView({
                   <div key={`${mObj.key}-w-${week.weekNum}`} class="nui-calendar-week-row">
                     <div class="nui-calendar-days-row">
                       {week.days.map((cell, colIdx) => {
-                        const isSelected = selectedDateStr === cell.dateStr;
-                        const hasSelectedMonthLoaded = loadedMonths.some((m) => m.key === selectedMonthKey);
+                        const ownerMonthKey = `${cell.year}-${cell.month + 1}`;
+                        const hasOwnerMonthLoaded = loadedMonthKeySet.has(ownerMonthKey);
+                        const isDuplicateOverlapCell = !cell.isCurrentMonth && hasOwnerMonthLoaded;
+
+                        // 相鄰月份已載入於畫面時，將重複的跨月補白格渲染為純淨靜態佔位格，避免日期／晶片／藍框雙重顯示
+                        if (isDuplicateOverlapCell) {
+                          return (
+                            <div
+                              key={`${mObj.key}-pad-${cell.dateStr}`}
+                              class="calendar-day-cell calendar-day-cell--other-month calendar-day-cell--overlap-spacer"
+                              aria-hidden="true"
+                              onClick={() => clearSelectedDate()}
+                            />
+                          );
+                        }
+
                         const isPrimarySelectedCell =
-                          isSelected &&
-                          (hasSelectedMonthLoaded ? mObj.key === selectedMonthKey : cell.isCurrentMonth);
+                          selectedDateStr !== null &&
+                          selectedDateStr === cell.dateStr &&
+                          (hasOwnerMonthLoaded
+                            ? mObj.key === ownerMonthKey
+                            : hasSelectedMonthLoaded
+                            ? mObj.key === selectedMonthKey
+                            : cell.isCurrentMonth);
                         const isToday = cell.isToday;
                         const dailyNote = getDailyNoteForDay(cell);
                         const dayTasks = getTasksForDay(cell);
@@ -1577,10 +1646,14 @@ export function CalendarView({
                             key={cell.dateStr}
                             ref={isPrimarySelectedCell ? selectedCellRef : undefined}
                             data-date={cell.dateStr}
-                            class={`calendar-day-cell ${isSelected ? 'calendar-day-cell--selected' : ''} ${isPrimarySelectedCell ? 'calendar-day-cell--primary-selected' : ''} ${isToday ? 'calendar-day-cell--today' : ''} ${!cell.isCurrentMonth ? 'calendar-day-cell--other-month' : ''}`}
+                            class={`calendar-day-cell ${isPrimarySelectedCell ? 'calendar-day-cell--selected calendar-day-cell--primary-selected' : ''} ${isToday ? 'calendar-day-cell--today' : ''} ${!cell.isCurrentMonth ? 'calendar-day-cell--other-month' : ''}`}
                             onClick={() => {
+                              if (isPrimarySelectedCell) {
+                                clearSelectedDate();
+                                return;
+                              }
                               setSelectedDateStr(cell.dateStr);
-                              setSelectedMonthKey(mObj.key);
+                              setSelectedMonthKey(hasOwnerMonthLoaded ? ownerMonthKey : mObj.key);
                               setViewYear(cell.year);
                               setViewMonth(cell.month);
                               setSelectedDayInfo({
@@ -1711,7 +1784,7 @@ export function CalendarView({
                             </div>
 
                             {/* 選中此日期時：浮起「新增任務」與「建立每日筆記」雙按鈕 */}
-                            {isSelected && (
+                            {isPrimarySelectedCell && (
                               <div class="calendar-day-cell__quick-actions" onClick={(e) => e.stopPropagation()}>
                                 <button
                                   type="button"
@@ -1874,10 +1947,10 @@ export function CalendarView({
       >
         <div class="nui-cal-mobile-day-bar__date">
           <span class="nui-cal-mobile-day-bar__label">
-            {selectedDayInfo.month + 1}月{selectedDayInfo.day}日
+            {effectiveSelectedDayInfo.month + 1}月{effectiveSelectedDayInfo.day}日
           </span>
           <span class="nui-cal-mobile-day-bar__sub">
-            {selectedDateStr === todayDateStr ? '今天' : selectedDayInfo.weekdayZh}
+            {effectiveSelectedDateStr === todayDateStr ? '今天' : effectiveSelectedDayInfo.weekdayZh}
           </span>
         </div>
         <div class="nui-cal-mobile-day-bar__actions">
@@ -1922,7 +1995,7 @@ export function CalendarView({
         }}
         category={quickTaskCategory}
         onCategoryChange={setQuickTaskCategory}
-        scheduleLabel={selectedDayInfo.weekdayFullZh}
+        scheduleLabel={effectiveSelectedDayInfo.weekdayFullZh}
         scheduleTitle="排程日期"
         flag={quickTaskFlag}
         onToggleFlag={() => setQuickTaskFlag((prev) => !prev)}

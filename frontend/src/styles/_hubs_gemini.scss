@@ -2936,6 +2936,18 @@
         }
       }
 
+      // 相鄰月份已載入時的重複跨月純淨靜態空白佔位格（雙主題低干擾留白、無 hover 高亮）
+      &--overlap-spacer {
+        background: color-mix(in oklab, var(--gm-surface-container-low) 52%, var(--gm-surface-canvas));
+        opacity: 1;
+        cursor: default;
+        user-select: none;
+
+        &:hover {
+          background: color-mix(in oklab, var(--gm-surface-container-low) 52%, var(--gm-surface-canvas));
+        }
+      }
+
       // 頂部日期數字列
       &__top {
         display: flex;

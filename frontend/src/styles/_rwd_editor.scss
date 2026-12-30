@@ -663,7 +663,7 @@ html[data-resolved-theme="dark"] .nui-table-scroll-frame {
   @include tablet {
     // 平板端改為右側固定懸浮抽屜，不再將 768px 編輯器擠壓成窄條
     position: fixed !important;
-    top: 46px !important;
+    top: var(--tabbar-height, 54px) !important;
     right: 0 !important;
     bottom: 0 !important;
     width: 340px !important;
@@ -693,7 +693,7 @@ html[data-resolved-theme="dark"] .nui-table-scroll-frame {
 
   @include tablet {
     position: fixed !important;
-    top: 46px !important;
+    top: var(--tabbar-height, 54px) !important;
     right: 0 !important;
     bottom: 0 !important;
     width: 340px !important;

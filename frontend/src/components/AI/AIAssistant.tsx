@@ -2580,7 +2580,7 @@ export function AIAssistant() {
       <div class="nraft-ai-assistant__header">
         <div class="nraft-ai-assistant__header-top">
           <div class="nraft-ai-assistant__brand">
-            <GlowIcon size={18} class="nraft-ai-assistant__brand-sparkle" />
+            <GlowIcon size={40} class="nraft-ai-assistant__brand-sparkle" />
             <span class="nraft-ai-assistant__title">Glow</span>
 
             {recentFiveConversations.length > 0 && (
@@ -3090,7 +3090,7 @@ export function AIAssistant() {
                         }`}
                       >
                         <div class="nraft-ai-assistant__msg-identity">
-                          <GlowIcon size={16} class="nraft-ai-assistant__msg-sparkle" />
+                          <GlowIcon size={40} class="nraft-ai-assistant__msg-sparkle" />
                           <span class="nraft-ai-assistant__msg-author">Glow</span>
                         </div>
                         <span class="nraft-ai-assistant__msg-time">{m.timestamp}</span>
@@ -3114,7 +3114,7 @@ export function AIAssistant() {
                     {isWelcome && isOnlyWelcome ? (
                       <div class="nraft-ai-welcome">
                         <div class="nraft-ai-welcome__sparkle" aria-hidden="true">
-                          <GlowIcon size={38} />
+                          <GlowIcon size={48} />
                         </div>
                         <h2 class="nraft-ai-welcome__greeting">{welcomeGreetingTitle}</h2>
                         <p class="nraft-ai-welcome__subtitle">{welcomeSubtitle}</p>

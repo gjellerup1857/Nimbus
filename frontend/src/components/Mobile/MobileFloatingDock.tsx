@@ -145,7 +145,7 @@ export function MobileFloatingDock({ onNewDoc }: MobileFloatingDockProps) {
           aria-label="Glow"
           data-testid="dock-btn-ai"
         >
-          <GlowIcon size={18} />
+          <GlowIcon size={40} />
         </button>
 
         {/* 主色實心圓 + 新增文件按鈕 */}

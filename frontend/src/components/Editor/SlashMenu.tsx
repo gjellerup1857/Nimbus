@@ -231,7 +231,7 @@ const SLASH_ITEMS: SlashMenuItem[] = [
     title: 'Glow AI 寫作助手',
     desc: '讓 Glow 幫你續寫、擴寫或潤飾',
     category: 'tools',
-    icon: <GlowIcon size={18} />,
+    icon: <GlowIcon size={40} />,
     type: 'paragraph',
     action: 'ai',
     keywords: ['ai', 'glow', 'zhushou'],

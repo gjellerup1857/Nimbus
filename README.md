@@ -4,9 +4,9 @@
 >
 > **Nimbus — All your ideas, in the cloud. Intelligent Cloud Notes for spontaneous capture, collaboration & Glow AI assistance** — built with Go 1.26 and Preact 10 (13 MB container image): POSIX atomic file storage + lock-free `UserCache`/`MetaCache` + embedded pure-Go SQLite FTS5 self-healing index + Cloudflare R2 write-behind backup + dynamic Open Graph `/doc/{id}` link previews + SMTP/Resend Magic Link invites + D3 knowledge graph/mindmap + unified Kanban tasks & continuous multi-month calendar + resilient BYOK/OpenRouter Glow AI assistant + MCP Server (`/api/v1/mcp`), ARD v0.91, `llms.txt` & WebMCP + Lighthouse 5×100.
 
-- **線上體驗 Live Demo**：[https://nraft-docs-rebecca.fly.dev](https://nraft-docs-rebecca.fly.dev)
+- **線上體驗 Live Demo**：[https://nimbus-notes.fly.dev](https://nimbus-notes.fly.dev)
 - **GitHub 儲存庫 Repository**：[https://github.com/gjellerup1857/Nimbus](https://github.com/gjellerup1857/Nimbus)
-- **AI Agent 探索入口**：[`/llms.txt`](https://nraft-docs-rebecca.fly.dev/llms.txt) · [`/.well-known/ard.json`](https://nraft-docs-rebecca.fly.dev/.well-known/ard.json) · [`/.well-known/mcp/server-card.json`](https://nraft-docs-rebecca.fly.dev/.well-known/mcp/server-card.json)
+- **AI Agent 探索入口**：[`/llms.txt`](https://nimbus-notes.fly.dev/llms.txt) · [`/.well-known/ard.json`](https://nimbus-notes.fly.dev/.well-known/ard.json) · [`/.well-known/mcp/server-card.json`](https://nimbus-notes.fly.dev/.well-known/mcp/server-card.json)
 
 ---
 
@@ -107,5 +107,5 @@ CGO_ENABLED=0 go build -ldflags="-w -s" -o nimbus-server ./cmd/server/main.go
 ## 作者與授權 Author & License
 
 - **Author**: [gjellerup1857](https://github.com/gjellerup1857)
-- **Live Demo**: [https://nraft-docs-rebecca.fly.dev](https://nraft-docs-rebecca.fly.dev)
+- **Live Demo**: [https://nimbus-notes.fly.dev](https://nimbus-notes.fly.dev)
 - **Repository**: [https://github.com/gjellerup1857/Nimbus](https://github.com/gjellerup1857/Nimbus)

@@ -2475,6 +2475,15 @@
     touch-action: manipulation;
     transition: background-color var(--gm-duration-fast, 150ms) ease;
 
+    .slash-item-icon:has([data-icon="glow"]) {
+      width: 44px;
+      height: 44px;
+      min-width: 44px;
+      min-height: 44px;
+      border-radius: 12px;
+      flex-shrink: 0;
+    }
+
     &--active {
       background: var(--gm-primary-container) !important;
       color: var(--gm-on-primary-container);

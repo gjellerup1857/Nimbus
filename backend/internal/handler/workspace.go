@@ -517,7 +517,7 @@ func (h *WorkspaceHandler) InviteMember(w http.ResponseWriter, r *http.Request) 
 	})
 	invalidateUserCache(h.DataDir)
 
-	appBaseURL := "https://nraft-docs-rebecca.fly.dev"
+	appBaseURL := "https://nimbus-notes.fly.dev"
 	if h.Mailer != nil && h.Mailer.AppBaseURL != "" {
 		appBaseURL = h.Mailer.AppBaseURL
 	}

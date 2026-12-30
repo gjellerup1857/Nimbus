@@ -36,7 +36,7 @@
 
   @include mobile {
     position: fixed !important;
-    top: calc(48px + env(safe-area-inset-top, 0px) + 6px);
+    top: calc(var(--tabbar-height, 52px) + env(safe-area-inset-top, 0px) + 6px);
     left: 10px !important;
     right: 10px !important;
     width: auto !important;
@@ -908,7 +908,7 @@
               opacity var(--gm-duration-fast, 150ms) ease;
 
   .nui-dock-capsule {
-    height: 52px;
+    height: 58px;
     padding: 5px 6px;
     gap: 4px;
     border-radius: var(--gm-radius-pill, 9999px);
@@ -920,7 +920,7 @@
 
     .dock-btn {
       width: 44px;
-      height: 42px;
+      height: 44px;
       border-radius: var(--gm-radius-pill, 9999px);
       border: none;
       background: transparent;
@@ -946,8 +946,10 @@
       }
 
       &.dock-btn--ai {
-        width: 42px;
-        height: 42px;
+        width: 46px;
+        height: 46px;
+        min-width: 46px;
+        min-height: 46px;
         border-radius: var(--gm-radius-pill, 9999px);
         background: color-mix(in oklab, var(--gm-primary) 10%, transparent);
         color: var(--gm-primary);
@@ -958,8 +960,8 @@
       }
 
       &.dock-btn--add {
-        width: 42px;
-        height: 42px;
+        width: 44px;
+        height: 44px;
         margin-left: 2px;
         border-radius: var(--gm-radius-pill, 9999px);
         background: var(--gm-primary);

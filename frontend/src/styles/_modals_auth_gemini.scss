@@ -208,13 +208,15 @@
     }
 
     .nui-auth-logo-badge {
-      width: 60px;
-      height: 60px;
+      width: 68px;
+      height: 68px;
+      min-width: 40px;
+      min-height: 40px;
       padding: 0;
       overflow: hidden;
       background: transparent;
       border: 1px solid color-mix(in oklab, var(--gm-primary) 18%, var(--gm-outline-variant));
-      border-radius: 16px;
+      border-radius: 18px;
       margin-bottom: 16px;
       box-shadow: 0 8px 22px color-mix(in oklab, var(--gm-primary) 16%, transparent), var(--gm-elevation-1);
 
@@ -546,9 +548,14 @@
 }
 
 .nui-sso-guide-logo {
-  object-fit: contain;
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  min-height: 44px;
+  object-fit: cover;
   display: block;
-  border-radius: 6px;
+  border-radius: 12px;
+  flex-shrink: 0;
 }
 
 .nui-sso-guide-brand-name {
@@ -747,6 +754,17 @@ body .nraft-settings-layout,
     .nav-svg-icon {
       color: var(--gm-on-surface-muted);
       transition: color var(--gm-duration-fast, 150ms) ease;
+
+      &--glow {
+        width: 40px;
+        height: 40px;
+        min-width: 40px;
+        min-height: 40px;
+      }
+    }
+
+    &:has(.nav-svg-icon--glow) {
+      padding: 4px 12px;
     }
 
     &:hover {

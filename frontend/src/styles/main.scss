@@ -218,7 +218,7 @@ h1, h2, h3, h4, .headline, .nraft-modal__title {
     display: flex;
     flex-direction: row;
     width: 100%;
-    height: calc(100vh - 48px);
+    height: calc(100vh - 56px);
     min-height: 0;
     background: transparent;
     overflow: hidden;
@@ -317,20 +317,20 @@ h1, h2, h3, h4, .headline, .nraft-modal__title {
   }
 }
 
-// 全域側邊欄控制開關按鈕 (原廠規範：純淨 32x32px 正方形圓角按鈕，徹底消除畸形邊框與突兀文字 caret)
+// 全域側邊欄控制開關按鈕 (統一 40x40px 圓角按鈕，與 40x40px Nimbus Logo 視覺等高對齊)
 .nui-sidebar-toggle-btn,
 .nui-right-sidebar-toggle-btn {
   display: inline-flex !important;
   align-items: center !important;
   justify-content: center !important;
-  width: 32px !important;
-  height: 32px !important;
-  min-width: 32px !important;
-  max-width: 32px !important;
-  min-height: 32px !important;
-  max-height: 32px !important;
+  width: 40px !important;
+  height: 40px !important;
+  min-width: 40px !important;
+  max-width: 40px !important;
+  min-height: 40px !important;
+  max-height: 40px !important;
   padding: 0 !important;
-  border-radius: 6px !important;
+  border-radius: 10px !important;
   background: transparent !important;
   border: none !important;
   outline: none !important;
@@ -360,10 +360,10 @@ h1, h2, h3, h4, .headline, .nraft-modal__title {
   }
 
   svg {
-    width: 17px !important;
-    height: 17px !important;
+    width: 20px !important;
+    height: 20px !important;
     stroke: currentColor !important;
-    stroke-width: 1.5 !important;
+    stroke-width: 1.65 !important;
     display: block !important;
     flex-shrink: 0 !important;
   }
@@ -383,12 +383,12 @@ h1, h2, h3, h4, .headline, .nraft-modal__title {
 }
 
 // ==========================================
-// 1. 頂部多頁籤列 (TabBar - 圖 1~4 全局標配，置頂橫跨 100% 寬度)
+// 1. 頂部多頁籤列 (TabBar - 全局標配，容納 >= 40x40px 品牌 Logo 與互動圖示)
 // ==========================================
 .nraft-tabbar {
-  height: 48px !important;
-  min-height: 48px;
-  max-height: 48px;
+  height: 56px !important;
+  min-height: 56px;
+  max-height: 56px;
   width: 100%;
   flex-shrink: 0;
   background: $bg-sidebar !important;
@@ -420,8 +420,12 @@ h1, h2, h3, h4, .headline, .nraft-modal__title {
     border: none !important;
     outline: none !important;
     box-shadow: none !important;
-    padding: 3px;
-    border-radius: 6px;
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+    padding: 2px;
+    border-radius: 12px;
     cursor: pointer;
     display: inline-flex;
     align-items: center;
@@ -439,11 +443,13 @@ h1, h2, h3, h4, .headline, .nraft-modal__title {
   }
 
   &__logo-img {
-    width: 22px;
-    height: 22px;
-    object-fit: contain;
+    width: 40px;
+    height: 40px;
+    min-width: 40px;
+    min-height: 40px;
+    object-fit: cover;
     display: block;
-    border-radius: 4px;
+    border-radius: 10px;
     pointer-events: none;
   }
 
@@ -547,8 +553,10 @@ h1, h2, h3, h4, .headline, .nraft-modal__title {
     }
 
     .nui-header-icon-circle-btn {
-      width: 28px;
-      height: 28px;
+      width: 40px;
+      height: 40px;
+      min-width: 40px;
+      min-height: 40px;
       border-radius: 50%;
       border: none;
       background: transparent;
@@ -577,8 +585,10 @@ h1, h2, h3, h4, .headline, .nraft-modal__title {
     background: transparent;
     border: none;
     color: $text-secondary;
-    width: 28px;
-    height: 28px;
+    width: 40px;
+    height: 40px;
+    min-width: 40px;
+    min-height: 40px;
     border-radius: $radius-sm;
     cursor: pointer;
     display: flex;
@@ -4374,17 +4384,17 @@ dialog.nraft-editor-image-lightbox {
 // ==========================================
 .nraft-assistant-fab {
   position: fixed;
-  bottom: 20px;
+  bottom: 22px;
   right: 24px;
-  height: 38px;
+  height: 54px;
   background: #ffffff;
-  border-radius: 20px;
+  border-radius: 9999px;
   border: 1px solid rgba(0, 0, 0, 0.06);
   box-shadow: 0 6px 18px rgba(0, 0, 0, 0.1), 0 2px 4px rgba(0, 0, 0, 0.04);
-  padding: 0 16px 0 10px;
+  padding: 0 20px 0 8px;
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   cursor: pointer;
   z-index: 100;
   transition: all 0.2s cubic-bezier(0.4, 0, 0.2, 1);
@@ -11124,11 +11134,13 @@ dialog.nraft-editor-image-lightbox {
     }
 
     .nui-auth-logo-badge {
-      width: 56px;
-      height: 56px;
+      width: 68px;
+      height: 68px;
+      min-width: 40px;
+      min-height: 40px;
       background: var(--gm-surface-container-low, #f8fafd);
       border: 1px solid var(--gm-outline-variant, rgba(15, 23, 42, 0.08));
-      border-radius: 15px;
+      border-radius: 18px;
       margin-top: 0;
       margin-bottom: 14px;
       display: flex;

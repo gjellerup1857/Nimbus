@@ -1,7 +1,7 @@
-# fly.toml app configuration file generated for Nraft.do
+# fly.toml app configuration file for Nimbus
 # 參閱 https://fly.io/docs/reference/configuration/
 
-app = "nraft-docs-rebecca"
+app = "nimbus-notes"
 primary_region = "nrt" # 東京節點 (亦可選擇 hkg 香港或 sin 新加坡)
 
 [build]
@@ -22,7 +22,7 @@ primary_region = "nrt" # 東京節點 (亦可選擇 hkg 香港或 sin 新加坡)
 
 # 掛載 Fly.io 每月免費 3GB 持久化磁碟，保證使用者資料永不遺失
 [mounts]
-  source = "nraft_data"
+  source = "nimbus_data"
   destination = "/app/data"
   initial_size = "1gb"
 

@@ -1,0 +1,34 @@
+# Fly.io configuration for legacy 301 Permanent Redirector (nraft-docs-rebecca)
+# 參閱 https://fly.io/docs/reference/configuration/
+# 注意：本設定刻意不掛載任何 [mounts]，保持零磁碟依賴並避免動用既有資料磁碟。
+
+app = "nraft-docs-rebecca"
+primary_region = "nrt" # 東京節點（對齊原服務區域）
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  PORT = "8080"
+  # TARGET_BASE_URL 為必填 Origin（不可含路徑、Query、Fragment 或尾隨斜線），
+  # 請勿寫死於版本庫，部署前透過 Fly Secrets 注入：
+  #   flyctl secrets set -a nraft-docs-rebecca TARGET_BASE_URL="https://<新域名>"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = "stop"
+  auto_start_machines = true
+  min_machines_running = 0 # 平時自動休眠零待命成本，有人存取舊連結時自動秒醒執行 301 轉址
+  processes = ["app"]
+
+  [[http_service.checks]]
+    interval = "30s"
+    timeout = "5s"
+    grace_period = "5s"
+    method = "GET"
+    path = "/healthz"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "256mb"

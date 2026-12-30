@@ -20,7 +20,7 @@ export function AIAssistantButton() {
       aria-label="Glow"
     >
       <span class="nraft-assistant-fab__sparkle" aria-hidden="true">
-        <GlowIcon size={18} />
+        <GlowIcon size={40} />
       </span>
       <span class="nraft-assistant-fab__text">Glow</span>
     </button>

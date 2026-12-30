@@ -68,10 +68,12 @@ describe('頂部導覽列、側邊欄與文件總管精緻化視覺測試 (Topba
 
     const logoBtn = container.querySelector('.nraft-tabbar__logo-btn');
     expect(logoBtn).not.toBeNull();
-    // 驗證包含品牌 Logo 圖示元件，且路徑指向 /logo.png
+    // 驗證包含品牌 Logo 圖示元件，且路徑指向 /logo.png 且尺寸 >= 40x40px
     const brandLogoImg = logoBtn!.querySelector('img.nraft-tabbar__logo-img') as HTMLImageElement;
     expect(brandLogoImg).not.toBeNull();
     expect(brandLogoImg.src).toContain('/logo.png');
+    expect(Number(brandLogoImg.getAttribute('width'))).toBeGreaterThanOrEqual(40);
+    expect(Number(brandLogoImg.getAttribute('height'))).toBeGreaterThanOrEqual(40);
   });
 
   it('TC-UI-03: TabBar 搜尋列回滾為膠囊風格 [ 🔍 開啟 ⌘K ]，支援輸入與清除', async () => {
@@ -244,16 +246,16 @@ describe('頂部導覽列、側邊欄與文件總管精緻化視覺測試 (Topba
     expect(scssContent).toMatch(/\.nui-topbar-center\s*\{[^}]*left:\s*50%/);
   });
 
-  it('TC-UI-09: 全域導航列高度設定為 48px 且內容區域聯動適配 calc(100vh - 48px)', async () => {
+  it('TC-UI-09: 全域導航列高度設定為 56px（容納 >= 40x40px Logo）且內容區域聯動適配 calc(100vh - 56px)', async () => {
     const fs = await import('fs');
     const path = await import('path');
     const scssPath = path.resolve(__dirname, '../../src/styles/main.scss');
     const scssContent = fs.readFileSync(scssPath, 'utf-8');
 
-    // 1. 驗證頂部 TabBar 高度設定為 48px
-    expect(scssContent).toMatch(/\.nraft-tabbar\s*\{[^}]*height:\s*48px\s*!important/);
+    // 1. 驗證頂部 TabBar 高度設定為 56px（完美容納 40x40px 品牌 Logo 與 44x44px 觸控按鈕）
+    expect(scssContent).toMatch(/\.nraft-tabbar\s*\{[^}]*height:\s*56px\s*!important/);
 
-    // 2. 驗證內容容器高度聯動適配 calc(100vh - 48px)
-    expect(scssContent).toMatch(/height:\s*calc\(100vh\s*-\s*48px\)/);
+    // 2. 驗證內容容器高度聯動適配 calc(100vh - 56px)
+    expect(scssContent).toMatch(/height:\s*calc\(100vh\s*-\s*56px\)/);
   });
 });

@@ -126,8 +126,8 @@ body.is-resizing-sidebar-section {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  height: 48px;
-  min-height: 48px;
+  height: 56px;
+  min-height: 56px;
   padding: 0 16px;
   background: var(--gm-surface-shell);
   color: var(--gm-on-surface);
@@ -137,7 +137,7 @@ body.is-resizing-sidebar-section {
 
   @include mobile {
     height: auto;
-    min-height: calc(44px + env(safe-area-inset-top, 0px));
+    min-height: calc(52px + env(safe-area-inset-top, 0px));
     padding: max(6px, env(safe-area-inset-top, 6px)) max(10px, env(safe-area-inset-right, 10px)) 6px max(10px, env(safe-area-inset-left, 10px));
     gap: 8px;
   }
@@ -1626,7 +1626,12 @@ body.is-resizing-sidebar-section {
   }
 
   &__logo-btn {
-    border-radius: var(--gm-radius-pill, 9999px);
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+    padding: 2px;
+    border-radius: 12px;
 
     &:hover {
       background: var(--gm-surface-container-high) !important;
@@ -1634,19 +1639,35 @@ body.is-resizing-sidebar-section {
   }
 
   &__logo-img {
-    border-radius: 6px;
+    width: 40px;
+    height: 40px;
+    min-width: 40px;
+    min-height: 40px;
+    border-radius: 10px;
     object-fit: cover;
     display: block;
+    box-shadow:
+      0 1px 3px rgba(15, 23, 42, 0.1),
+      0 0 0 1px color-mix(in oklab, var(--gm-outline-variant) 78%, transparent);
   }
 
   .nui-sidebar-toggle-btn,
   .nui-right-sidebar-toggle-btn,
   .nui-header-icon-circle-btn {
+    width: 40px !important;
+    height: 40px !important;
+    min-width: 40px !important;
+    min-height: 40px !important;
     border-radius: var(--gm-radius-pill, 9999px) !important;
     color: var(--gm-on-surface-variant) !important;
     transition:
       background-color var(--gm-duration-fast, 150ms) var(--gm-motion-emphasized),
       color var(--gm-duration-fast, 150ms) var(--gm-motion-emphasized) !important;
+
+    &.nui-sidebar-toggle-btn--tabbar > svg {
+      width: 20px !important;
+      height: 20px !important;
+    }
 
     &:hover {
       background: var(--gm-surface-container-high) !important;

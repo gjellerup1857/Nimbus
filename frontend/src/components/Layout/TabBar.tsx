@@ -545,7 +545,7 @@ export function TabBar({
                 sidebarCollapsed.value = !sidebarCollapsed.value;
               }}
             >
-              <SidebarToggleIcon size={18} />
+              <SidebarToggleIcon size={20} />
             </button>
           )
         ) : (
@@ -581,8 +581,9 @@ export function TabBar({
                 src="/logo.png"
                 alt="Nimbus"
                 class="nraft-tabbar__logo-img"
-                width="22"
-                height="22"
+                width="40"
+                height="40"
+                decoding="async"
               />
             </button>
 
@@ -594,7 +595,7 @@ export function TabBar({
               title={sidebarCollapsed.value ? '展開側邊欄' : '收起側邊欄'}
               aria-label={sidebarCollapsed.value ? '展開側邊欄' : '收起側邊欄'}
             >
-              <SidebarToggleIcon size={17} />
+              <SidebarToggleIcon size={20} />
             </button>
           </Fragment>
         )}

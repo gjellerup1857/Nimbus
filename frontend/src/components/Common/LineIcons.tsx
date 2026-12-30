@@ -48,17 +48,24 @@ function Svg({
   );
 }
 
+export const MIN_BRAND_ICON_SIZE = 40;
+
 /**
  * Nimbus Glow AI 助理「雲隙星光 · Cloud-Prism Luminary」三層向量品牌圖示：
- * 每個實例透過 useRef 配置獨立遞增漸層 ID，杜絕同頁多實例 DOM SVG ID 衝突。
+ * 每個實例透過 useRef 配置獨立遞增漸層 ID，杜絕同頁多實例 DOM SVG ID 衝突；
+ * 並強制鎖定渲染尺寸 >= 40x40px，確保全站品牌識別清晰一致。
  */
 export const GlowIcon = ({
-  size = 16,
+  size = MIN_BRAND_ICON_SIZE,
   strokeWidth = 1.75,
   class: classProp,
   className: classNameProp,
   gradient = true,
 }: GlowIconProps) => {
+  const effectiveSize = Math.max(
+    MIN_BRAND_ICON_SIZE,
+    Number.isFinite(size) ? Number(size) : MIN_BRAND_ICON_SIZE
+  );
   const gradIdsRef = useRef<{
     main: string;
     core: string;
@@ -77,14 +84,22 @@ export const GlowIcon = ({
 
   return (
     <svg
-      width={size}
-      height={size}
+      width={effectiveSize}
+      height={effectiveSize}
       viewBox="0 0 24 24"
       fill="none"
       data-icon="glow"
       class={resolvedClass}
       aria-hidden="true"
-      style={{ display: 'inline-block', flexShrink: 0, verticalAlign: 'middle' }}
+      style={{
+        width: `${effectiveSize}px`,
+        height: `${effectiveSize}px`,
+        minWidth: `${MIN_BRAND_ICON_SIZE}px`,
+        minHeight: `${MIN_BRAND_ICON_SIZE}px`,
+        display: 'inline-block',
+        flexShrink: 0,
+        verticalAlign: 'middle',
+      }}
     >
       {gradient && (
         <defs>

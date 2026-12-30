@@ -1464,7 +1464,7 @@ export function WorkspaceSettings({ onClose, onSaveAiSettings, onSwitchWorkspace
               class={`nraft-settings-nav-item ${activeMenu === 'ai' ? 'nraft-settings-nav-item--active' : ''}`}
               onClick={() => handleSelectMenu('ai')}
             >
-              <GlowIcon size={16} gradient={false} class="nav-svg-icon" />
+              <GlowIcon size={40} gradient={true} class="nav-svg-icon nav-svg-icon--glow" />
               <span>Glow</span>
             </button>
 

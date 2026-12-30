@@ -404,8 +404,8 @@ export function AuthPage() {
             <img
               src="/nimbus-icon-192.png"
               alt="Nimbus Logo"
-              width="60"
-              height="60"
+              width="68"
+              height="68"
               decoding="async"
               {...({ fetchpriority: 'high' } as any)}
               class="nui-auth-logo-img"

@@ -160,11 +160,15 @@
   }
 
   &__brand-sparkle {
+    width: 40px;
+    height: 40px;
+    min-width: 40px;
+    min-height: 40px;
     flex-shrink: 0;
   }
 
   &__title {
-    font-size: 0.98rem;
+    font-size: 1.05rem;
     font-weight: 600;
     color: var(--gm-on-surface);
     letter-spacing: -0.01em;
@@ -861,6 +865,10 @@
   }
 
   &__msg-sparkle {
+    width: 40px;
+    height: 40px;
+    min-width: 40px;
+    min-height: 40px;
     flex-shrink: 0;
   }
 
@@ -887,8 +895,10 @@
       display: inline-flex;
       align-items: center;
       justify-content: center;
-      width: 56px;
-      height: 56px;
+      width: 68px;
+      height: 68px;
+      min-width: 68px;
+      min-height: 68px;
       border-radius: var(--gm-radius-xl, 20px);
       background:
         radial-gradient(
@@ -2151,8 +2161,9 @@
   position: fixed;
   bottom: 22px;
   right: 24px;
-  height: 44px;
-  padding: 0 18px 0 14px;
+  height: 54px;
+  min-height: 54px;
+  padding: 0 20px 0 8px;
   border-radius: var(--gm-radius-pill, 9999px);
   border: 1px solid color-mix(in oklab, var(--gm-primary) 20%, var(--gm-outline-variant));
   background:
@@ -2168,7 +2179,7 @@
     0 6px 18px color-mix(in oklab, var(--gm-primary) 12%, transparent);
   display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   cursor: pointer;
   z-index: 100;
   user-select: none;
@@ -2202,6 +2213,10 @@
   }
 
   &__sparkle {
+    width: 40px;
+    height: 40px;
+    min-width: 40px;
+    min-height: 40px;
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -2214,8 +2229,8 @@
   }
 
   &__text {
-    font-size: 0.87rem;
-    font-weight: 600;
+    font-size: 0.96rem;
+    font-weight: 650;
     color: var(--gm-on-surface);
     letter-spacing: 0.01em;
   }

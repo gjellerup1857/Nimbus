@@ -53,7 +53,7 @@ func NewMailerFromEnv() *Mailer {
 		if flyApp := strings.TrimSpace(os.Getenv("FLY_APP_NAME")); flyApp != "" {
 			baseURL = "https://" + flyApp + ".fly.dev"
 		} else {
-			baseURL = "https://nraft-docs-rebecca.fly.dev"
+			baseURL = "https://nimbus-notes.fly.dev"
 		}
 	}
 	baseURL = strings.TrimRight(baseURL, "/")
@@ -239,7 +239,7 @@ func BuildInviteEmailHTML(data InviteEmailData) (string, string) {
               <table role="presentation" border="0" cellpadding="0" cellspacing="0" align="center">
                 <tr>
                   <td style="vertical-align: middle;">
-                    <div style="width: 36px; height: 36px; background: linear-gradient(135deg, #68B8F8 0%%, #9389F6 52%%, #C084FC 100%%); border-radius: 9px; display: inline-block; line-height: 36px; text-align: center; color: #ffffff; font-weight: bold; font-size: 20px;">
+                    <div style="width: 44px; height: 44px; background: linear-gradient(135deg, #68B8F8 0%%, #9389F6 52%%, #C084FC 100%%); border-radius: 11px; display: inline-block; line-height: 44px; text-align: center; color: #ffffff; font-weight: bold; font-size: 24px;">
                       N
                     </div>
                   </td>

@@ -60,10 +60,11 @@ export function SSOPopup() {
       <div class="nui-sso-guide-card">
         <div class="nui-sso-guide-brand">
           <img
-            src="/logo.png"
+            src="/nimbus-icon-192.png"
             alt="Nimbus"
-            width="28"
-            height="28"
+            width="44"
+            height="44"
+            decoding="async"
             class="nui-sso-guide-logo"
           />
           <strong class="nui-sso-guide-brand-name">Nimbus 帳號安全登入</strong>

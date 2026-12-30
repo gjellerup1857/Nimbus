@@ -113,7 +113,7 @@ function BootShellFallback() {
   return (
     <div class="nui-boot-shell" role="status" aria-live="polite">
       <div class="nui-boot-shell__logo" aria-hidden="true">
-        <img src="/nimbus-icon-192.png" alt="" width="48" height="48" decoding="async" class="nui-boot-shell__logo-img" />
+        <img src="/nimbus-icon-192.png" alt="" width="56" height="56" decoding="async" class="nui-boot-shell__logo-img" />
       </div>
       <div class="nui-boot-shell__spinner" aria-hidden="true" />
       <div class="nui-boot-shell__text">正在載入 Nimbus 工作區...</div>
@@ -402,8 +402,8 @@ function FirstPaintAuthGate({ onAuthenticated }: { onAuthenticated: () => void }
             <img
               src="/nimbus-icon-192.png"
               alt="Nimbus Logo"
-              width="60"
-              height="60"
+              width="68"
+              height="68"
               decoding="async"
               {...({ fetchpriority: 'high' } as any)}
               class="nui-auth-logo-img"

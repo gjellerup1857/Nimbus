@@ -3,7 +3,7 @@ import fs from 'fs';
 import path from 'path';
 
 const SCREENSHOTS_DIR = '/Users/user/.gemini/antigravity/brain/a33fa0a9-d89e-4919-ae3e-576036f7df82/screenshots';
-const BASE_URL = 'https://nraft-docs-rebecca.fly.dev';
+const BASE_URL = 'https://nimbus-notes.fly.dev';
 const CHROME_PATH = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 

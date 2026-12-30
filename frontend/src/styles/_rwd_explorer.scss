@@ -2614,7 +2614,7 @@
     pointer-events: auto;
     display: inline-flex;
     align-items: center;
-    height: 48px;
+    height: 58px;
     border-radius: var(--gm-radius-pill, 9999px);
     background: var(--gm-surface-glass);
     backdrop-filter: blur(24px) saturate(160%);
@@ -2629,7 +2629,7 @@
       align-items: center;
       justify-content: center;
       width: 44px;
-      height: 40px;
+      height: 44px;
       border-radius: var(--gm-radius-pill, 9999px);
       border: none;
       background: transparent;
@@ -2650,6 +2650,10 @@
       }
 
       &.dock-btn--ai {
+        width: 46px;
+        height: 46px;
+        min-width: 46px;
+        min-height: 46px;
         .nui-dock-rainbow-ring {
           width: 28px;
           height: 28px;
